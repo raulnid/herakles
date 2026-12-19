@@ -8,7 +8,7 @@ everything that comes back from the probed services as untrusted.
 - **No template injection.** Templates come only from the config and run once per step. A captured value that contains `{{ ... }}` stays literal text.
 - **No header injection.** Go rejects header values with line breaks, and herakles rejects them in multipart part headers.
 - **No log injection.** Every event is one line: line breaks in messages and attributes are replaced.
-- **No credential leaks on redirects.** Headers carrying secrets are dropped when a redirect leaves the host.
+- **No credential leaks on redirects.** Headers carrying secrets are dropped when a redirect leaves the host or downgrades from HTTPS to HTTP.
 - **Bounded work.** Every step has a timeout. Response bodies are streamed, and only 1 MiB (for JSONPath) or 200 bytes (for error messages) is kept. A panicking module fails its step, not the process.
 - **The container**, as shipped in the example manifests: static binary on distroless, non-root, read-only root filesystem, no capabilities, no service account token.
 

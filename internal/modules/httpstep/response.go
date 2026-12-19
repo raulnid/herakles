@@ -94,19 +94,32 @@ func (p *prefix) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// paths caches compiled JSONPath expressions; like templates, they come from
-// the config and never change.
-var paths sync.Map
+// maxCachedPaths bounds compiled JSONPath expressions so templated paths
+// (which vary per cycle or per item) cannot grow memory without limit.
+const maxCachedPaths = 1024
+
+var (
+	pathsMu sync.RWMutex
+	paths   = map[string]jp.Expr{}
+)
 
 func compile(path string) (jp.Expr, error) {
-	if x, ok := paths.Load(path); ok {
-		return x.(jp.Expr), nil
+	pathsMu.RLock()
+	x, ok := paths[path]
+	pathsMu.RUnlock()
+	if ok {
+		return x, nil
 	}
 	x, err := jp.ParseString(path)
 	if err != nil {
 		return nil, err
 	}
-	paths.Store(path, x)
+	pathsMu.Lock()
+	if len(paths) >= maxCachedPaths {
+		clear(paths)
+	}
+	paths[path] = x
+	pathsMu.Unlock()
 	return x, nil
 }
 

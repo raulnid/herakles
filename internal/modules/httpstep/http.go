@@ -306,16 +306,18 @@ func (c *Config) check(resp *http.Response, rb *respBody) (map[string]vars.Value
 }
 
 // withSafeRedirects shares the cycle's transport and cookies but, on a
-// redirect to another host, drops every header that carries a secret. Go
-// itself only drops Authorization and Cookie, so a custom X-Api-Key header
-// would otherwise follow the redirect.
+// redirect to another host or an HTTPS-to-HTTP downgrade, drops every header
+// that carries a secret. Go itself only drops Authorization and Cookie, so a
+// custom X-Api-Key header would otherwise follow the redirect.
 func withSafeRedirects(env *module.Env) *http.Client {
 	c := *env.HTTPClient
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
 		}
-		if env.Vars == nil || req.URL.Host == via[0].URL.Host {
+		sameHost := req.URL.Host == via[0].URL.Host
+		downgraded := via[0].URL.Scheme == "https" && req.URL.Scheme != "https"
+		if env.Vars == nil || (sameHost && !downgraded) {
 			return nil
 		}
 		for k, vs := range req.Header {

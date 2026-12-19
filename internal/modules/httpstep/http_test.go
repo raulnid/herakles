@@ -577,3 +577,35 @@ capture:
 		t.Errorf("Validate = %v", err)
 	}
 }
+
+func TestRedirectDowngradeDropsSecretHeaders(t *testing.T) {
+	v := vars.New()
+	v.Set("key", vars.Value{Raw: "secret-key-123", Secret: true})
+	c := withSafeRedirects(&module.Env{Vars: v, HTTPClient: &http.Client{}})
+
+	orig, _ := http.NewRequest(http.MethodGet, "https://api.example.com/start", nil)
+	next, _ := http.NewRequest(http.MethodGet, "http://api.example.com/plain", nil)
+	next.Header.Set("X-Api-Key", "secret-key-123")
+	next.Header.Set("X-Trace", "plain")
+
+	if err := c.CheckRedirect(next, []*http.Request{orig}); err != nil {
+		t.Fatal(err)
+	}
+	if next.Header.Get("X-Api-Key") != "" || next.Header.Get("X-Trace") != "plain" {
+		t.Errorf("headers after HTTPS->HTTP downgrade: %v", next.Header)
+	}
+}
+
+func TestJSONPathCacheBounded(t *testing.T) {
+	for i := range maxCachedPaths + 50 {
+		if _, err := compile(fmt.Sprintf("$.items[%d]", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pathsMu.RLock()
+	n := len(paths)
+	pathsMu.RUnlock()
+	if n > maxCachedPaths {
+		t.Errorf("cached JSONPaths = %d, exceeds bound %d", n, maxCachedPaths)
+	}
+}
