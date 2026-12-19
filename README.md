@@ -126,7 +126,7 @@ schema/               JSON Schema of the config
 - **No load testing.** Each labor runs once per cycle. Concurrency per labor is planned, with an isolated variable map for each copy.
 - **Leftovers last one cycle.** A hard kill between creating and deleting a resource leaves it until the next cycle's [sweep](docs/configuration.md#sweeping-leftovers-with-foreach) deletes it, if you configure one.
 - **`foreach` runs items in sequence and stops at the first failure.** There are no other loops, conditions or filters in the YAML; filter in the JSONPath.
-- **Payload uploads use chunked encoding.** Servers that require a `Content-Length` on uploads are not supported yet.
+- **Structured and multipart uploads use chunked encoding.** Raw `random` payloads send an exact `Content-Length`, while `zip`, `png`, and multipart uploads stream chunked.
 - **Probes from inside the cluster.** herakles probes your services from inside the cluster. It does not cover the client's network path: their DNS, proxies or certificates.
 - **A failed cycle is not a failed labor run.** When variables or TLS files cannot be loaded, no labor runs, so `labor_runs_total` and the SLO ratio do not see it. `herakles_cycle_success` and the `HeraklesCycleFailing` alert do.
 - **Burn-rate alerts on few samples.** A probe runs one request per step per cycle. With `interval: 30s` a 5m window holds about 10 runs, so the short windows react to single failures and the long windows decide.

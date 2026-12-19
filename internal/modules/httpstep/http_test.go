@@ -609,3 +609,36 @@ func TestJSONPathCacheBounded(t *testing.T) {
 		t.Errorf("cached JSONPaths = %d, exceeds bound %d", n, maxCachedPaths)
 	}
 }
+
+func TestRandomPayloadSendsContentLength(t *testing.T) {
+	var gotCL int64
+	var gotSum string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength <= 0 {
+			http.Error(w, "Content-Length required", http.StatusLengthRequired)
+			return
+		}
+		gotCL = r.ContentLength
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		sum := sha256.Sum256(data)
+		gotSum = hex.EncodeToString(sum[:])
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	res := run(t, nil, config(t, "method: PUT\nurl: "+srv.URL+"\nbody: {payload: {kind: random, size: 64KiB, as: upload}}"))
+	if res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	if gotCL != 64<<10 {
+		t.Errorf("Content-Length = %d, want %d", gotCL, 64<<10)
+	}
+	up := res.Captured["upload"].Raw.(map[string]any)
+	if up["sha256"] != gotSum || up["size"] != int64(64<<10) {
+		t.Errorf("upload = %v, server sha256 = %s", up, gotSum)
+	}
+}

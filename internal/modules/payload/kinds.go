@@ -10,7 +10,12 @@ import (
 )
 
 func init() {
-	Register("random", Kind{ContentType: "application/octet-stream", Ext: "bin", Write: writeRandom})
+	Register("random", Kind{
+		ContentType: "application/octet-stream",
+		Ext:         "bin",
+		ExactSize:   func(size int64) int64 { return size },
+		Write:       writeRandom,
+	})
 	Register("zip", Kind{ContentType: "application/zip", Ext: "zip", Write: writeZip})
 	Register("png", Kind{ContentType: "image/png", Ext: "png", Write: writePNG})
 }

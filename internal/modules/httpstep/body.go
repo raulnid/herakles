@@ -183,8 +183,7 @@ func (b *Body) build() (*reqBody, error) {
 	case b.Text != nil:
 		rb.r, rb.length, rb.ctype = strings.NewReader(*b.Text), int64(len(*b.Text)), "text/plain; charset=utf-8"
 	case b.Payload != nil:
-		// shortcut: payloads are sent chunked, add Content-Length for exact-size kinds if a server rejects chunked uploads.
-		rb.r, rb.length, rb.ctype, rb.uploads = rb.streams[b.Payload], -1, b.Payload.ContentType(), true
+		rb.r, rb.length, rb.ctype, rb.uploads = rb.streams[b.Payload], b.Payload.ExactLength(), b.Payload.ContentType(), true
 	case b.Multipart != nil:
 		pr, pw := io.Pipe()
 		mw := multipart.NewWriter(pw)

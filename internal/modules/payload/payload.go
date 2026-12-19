@@ -27,10 +27,12 @@ import (
 )
 
 // Kind writes about size bytes of incompressible content to w, reading
-// randomness from rng.
+// randomness from rng. ExactSize is optional and returns the exact wire length
+// for raw uploads when it is known ahead of time (-1 otherwise).
 type Kind struct {
 	ContentType string
 	Ext         string
+	ExactSize   func(size int64) int64
 	Write       func(w io.Writer, size int64, rng io.Reader) error
 }
 
@@ -83,6 +85,16 @@ func (s *Spec) Validate() error {
 func (s *Spec) ContentType() string { k, _ := lookup(s.Kind); return k.ContentType }
 
 func (s *Spec) Filename() string { k, _ := lookup(s.Kind); return "payload." + k.Ext }
+
+// ExactLength returns the exact byte length of the generated stream when known,
+// or -1 for variable-length kinds that must be sent chunked.
+func (s *Spec) ExactLength() int64 {
+	k, ok := lookup(s.Kind)
+	if !ok || k.ExactSize == nil {
+		return -1
+	}
+	return k.ExactSize(int64(s.Size))
+}
 
 // Open starts generating the payload. The stream must be read to EOF (or
 // closed) to release the generator goroutine.
