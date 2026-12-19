@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	mrand "math/rand/v2"
 	"regexp"
 	"strconv"
@@ -132,7 +133,19 @@ func (st *Stream) Sum() (sum string, size int64, complete bool) {
 // Size is a byte count written as 1024, 10KB or 5MiB.
 type Size int64
 
-var sizeRe = regexp.MustCompile(`^(\d+)\s*([KMG]i?B|B)?$`)
+var (
+	sizeRe   = regexp.MustCompile(`^(\d+)\s*([KMG]i?B|B)?$`)
+	sizeMult = map[string]int64{
+		"":    1,
+		"B":   1,
+		"KB":  1e3,
+		"MB":  1e6,
+		"GB":  1e9,
+		"KiB": 1 << 10,
+		"MiB": 1 << 20,
+		"GiB": 1 << 30,
+	}
+)
 
 func (s *Size) UnmarshalYAML(n *yaml.Node) error {
 	if module.Templated(n.Value) {
@@ -146,7 +159,10 @@ func (s *Size) UnmarshalYAML(n *yaml.Node) error {
 	if err != nil {
 		return err
 	}
-	mult := map[string]int64{"": 1, "B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}[m[2]]
+	mult := sizeMult[m[2]]
+	if v > math.MaxInt64/mult {
+		return fmt.Errorf("line %d: size %q overflows int64", n.Line, n.Value)
+	}
 	*s = Size(v * mult)
 	return nil
 }

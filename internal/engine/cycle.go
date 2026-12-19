@@ -4,14 +4,12 @@ import (
 	"context"
 	crand "crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"net/http/cookiejar"
-	"os"
 	"slices"
 	"time"
 
@@ -39,7 +37,7 @@ type run struct {
 func (e *Engine) cycle(ctx context.Context, t config.Target) bool {
 	start := time.Now()
 	v, err := vars.Resolve(e.cfg.Vars, t.Vars)
-	client, cerr := newClient(t.TLS)
+	client, cerr := newClientWithCache(t.TLS, e.tls)
 	if err = errors.Join(err, cerr); err != nil {
 		e.obs.CycleEnd(CycleReport{Target: t.Name, Err: err, Duration: time.Since(start)})
 		return false
@@ -259,27 +257,23 @@ func safeRun(ctx context.Context, m module.Module, cfg any, env *module.Env) (re
 // newClient builds the HTTP client of one cycle: keep-alive and cookies live
 // as long as the cycle, like a real client session.
 func newClient(c config.TLS) (*http.Client, error) {
+	return newClientWithCache(c, nil)
+}
+
+func newClientWithCache(c config.TLS, cache *tlsCache) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: c.InsecureSkipVerify} //nolint:gosec // opt-in per target
 	if c.CAFile != "" {
-		pem, err := os.ReadFile(c.CAFile)
+		pool, err := cache.pool(c.CAFile)
 		if err != nil {
-			return nil, fmt.Errorf("tls ca_file: %w", err)
-		}
-		pool, err := x509.SystemCertPool()
-		if err != nil {
-			pool = x509.NewCertPool()
-		}
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("tls ca_file %s: no PEM certificates found", c.CAFile)
+			return nil, err
 		}
 		tr.TLSClientConfig.RootCAs = pool
 	}
 	if c.CertFile != "" {
-		// The error names the files only: crypto/tls never quotes key material.
-		cert, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
+		cert, err := cache.cert(c.CertFile, c.KeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("tls cert_file %s, key_file %s: %w", c.CertFile, c.KeyFile, err)
+			return nil, err
 		}
 		tr.TLSClientConfig.Certificates = []tls.Certificate{cert}
 	}

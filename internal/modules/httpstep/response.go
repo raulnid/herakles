@@ -20,10 +20,20 @@ const (
 	excerptLen = 200
 	// shortcut: JSON captures and asserts parse at most 1 MiB, raise it if an API returns bigger documents.
 	maxJSON = 1 << 20
+	// maxDrain bounds response draining when the step neither parses JSON nor measures/hashes the body,
+	// so a misbehaving server cannot stream unbounded bytes while still allowing keep-alive reuse.
+	maxDrain = 1 << 20
 )
 
+var readBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32<<10)
+		return &b
+	},
+}
+
 // respBody is the response read in one streaming pass: hashed and counted
-// whole, with only a bounded prefix kept in memory.
+// whole when requested, with only a bounded prefix kept in memory.
 type respBody struct {
 	sha256 string
 	size   int64
@@ -31,21 +41,31 @@ type respBody struct {
 }
 
 // readBody hashes only when asked: sha256 of a large download costs CPU for nothing.
-func readBody(r io.Reader, keepJSON, hash bool) (*respBody, error) {
+func readBody(r io.Reader, keepJSON, hash, measure bool) (*respBody, error) {
 	keep := excerptLen
 	if keepJSON {
 		keep = maxJSON + 1
 	}
 	p := &prefix{max: keep}
 	var w io.Writer = p
-	h := sha256.New()
+	var h io.Writer
+	var sumFn func() string
 	if hash {
+		hasher := sha256.New()
+		h = hasher
+		sumFn = func() string { return hex.EncodeToString(hasher.Sum(nil)) }
 		w = io.MultiWriter(h, p)
 	}
-	n, err := io.Copy(w, r)
+	if !keepJSON && !measure {
+		r = io.LimitReader(r, maxDrain)
+	}
+	bufp := readBufPool.Get().(*[]byte)
+	n, err := io.CopyBuffer(w, r, *bufp)
+	readBufPool.Put(bufp)
+
 	rb := &respBody{size: n, head: p.b}
-	if hash {
-		rb.sha256 = hex.EncodeToString(h.Sum(nil))
+	if sumFn != nil {
+		rb.sha256 = sumFn()
 	}
 	return rb, err
 }

@@ -151,6 +151,7 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	if err != nil {
 		return module.Result{Err: err}
 	}
+	defer func() { _ = body.Close() }()
 	var reqBody io.Reader
 	if body.r != nil {
 		reqBody = body
@@ -159,7 +160,6 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	method := cmp.Or(strings.ToUpper(c.Method), http.MethodGet)
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, tr.clientTrace()), method, c.URL, reqBody)
 	if err != nil {
-		_ = body.Close()
 		return module.Result{Err: err}
 	}
 	req.ContentLength = body.length
@@ -180,7 +180,7 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 		return module.Result{Err: err, Phases: tr.phases(time.Now())}
 	}
 	defer resp.Body.Close()
-	rb, readErr := readBody(resp.Body, c.needsJSON(), c.hashes())
+	rb, readErr := readBody(resp.Body, c.needsJSON(), c.hashes(), c.downloads())
 	res := module.Result{Phases: tr.phases(time.Now()), Cert: module.FirstToExpire(resp.TLS)}
 	if body.uploads {
 		n, firstRead := body.stats()

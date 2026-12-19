@@ -110,6 +110,9 @@ func TestSizeAndSpec(t *testing.T) {
 	if err := yaml.Unmarshal([]byte("5 MegaBytes"), &s); err == nil {
 		t.Error("invalid size accepted")
 	}
+	if err := yaml.Unmarshal([]byte("99999999999GiB"), &s); err == nil {
+		t.Error("overflowing size accepted")
+	}
 	if err := (&Spec{Kind: "nope", Size: 1}).Validate(); err == nil || !strings.Contains(err.Error(), "unknown kind") {
 		t.Errorf("unknown kind: %v", err)
 	}

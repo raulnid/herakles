@@ -19,13 +19,18 @@ type Engine struct {
 	// Derived once from the immutable config instead of on every cycle.
 	needs map[*config.Step][]string
 	names map[*config.Labor][]string
+	tls   *tlsCache
 }
 
 func New(cfg *config.Config, obs Observer) *Engine {
 	if obs == nil {
 		obs = Observers{}
 	}
-	e := &Engine{cfg: cfg, obs: obs, needs: map[*config.Step][]string{}, names: map[*config.Labor][]string{}}
+	e := &Engine{
+		cfg: cfg, obs: obs,
+		needs: map[*config.Step][]string{}, names: map[*config.Labor][]string{},
+		tls: newTLSCache(),
+	}
 	for li := range cfg.Labors {
 		l := &cfg.Labors[li]
 		for _, steps := range [][]config.Step{l.Steps, l.Finally} {

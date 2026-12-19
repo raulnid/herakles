@@ -488,6 +488,52 @@ func TestClientCertRotation(t *testing.T) {
 	}
 }
 
+func TestTLSCacheReuseAndRotation(t *testing.T) {
+	ca1 := testpki.NewCA(t)
+	ca2 := testpki.NewCA(t)
+	dir := t.TempDir()
+	caFile, certFile, keyFile := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+
+	p1 := ca1.Issue(t, 10, time.Now().Add(time.Hour))
+	_ = os.WriteFile(caFile, ca1.PEM, 0o600)
+	_ = os.WriteFile(certFile, p1.CertPEM, 0o600)
+	_ = os.WriteFile(keyFile, p1.KeyPEM, 0o600)
+
+	cache := newTLSCache()
+	poolA, err := cache.pool(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolB, err := cache.pool(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if poolA != poolB {
+		t.Error("unchanged CA file should reuse the cached CertPool")
+	}
+
+	_ = os.WriteFile(caFile, ca2.PEM, 0o600)
+	poolC, err := cache.pool(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if poolC == poolA {
+		t.Error("rotated CA file must produce a fresh CertPool")
+	}
+
+	certA, err := cache.cert(certFile, keyFile)
+	if err != nil || certA.Leaf == nil || certA.Leaf.SerialNumber.Int64() != 10 {
+		t.Fatalf("certA = %v, err = %v", certA.Leaf, err)
+	}
+	p2 := ca1.Issue(t, 11, time.Now().Add(time.Hour))
+	_ = os.WriteFile(certFile, p2.CertPEM, 0o600)
+	_ = os.WriteFile(keyFile, p2.KeyPEM, 0o600)
+	certB, err := cache.cert(certFile, keyFile)
+	if err != nil || certB.Leaf == nil || certB.Leaf.SerialNumber.Int64() != 11 {
+		t.Fatalf("rotated certB = %v, err = %v", certB.Leaf, err)
+	}
+}
+
 func TestModulesGetTargetTLS(t *testing.T) {
 	e, _ := setup(t, `
 targets: [{name: dev, tls: {insecure_skip_verify: true}}]
