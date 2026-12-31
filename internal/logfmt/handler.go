@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -21,8 +22,63 @@ const (
 	KeyStep   = "step"
 )
 
-// oneLine keeps every event on one line, whatever an error message carries.
-var oneLine = strings.NewReplacer("\r\n", "; ", "\n", "; ", "\r", " ")
+// sanitize keeps every event on one line and neutralizes control characters
+// (including ANSI escapes), Unicode line separators, and BiDi overrides.
+func sanitize(s string) string {
+	clean := true
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if isUnsafeLogRune(r) {
+			clean = false
+			break
+		}
+		i += w
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\r' {
+			if i+1 < len(s) && s[i+1] == '\n' {
+				b.WriteString("; ")
+				i += 2
+				continue
+			}
+			b.WriteByte(' ')
+			i++
+			continue
+		}
+		if s[i] == '\n' {
+			b.WriteString("; ")
+			i++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == '\u0085' || r == '\u2028' || r == '\u2029':
+			b.WriteString("; ")
+		case isUnsafeLogRune(r):
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+		i += w
+	}
+	return b.String()
+}
+
+func isUnsafeLogRune(r rune) bool {
+	if unicode.IsControl(r) {
+		return true
+	}
+	// Unicode line/paragraph separators and BiDi formatting controls can forge log lines.
+	return r == '\u2028' || r == '\u2029' ||
+		r == '\u061c' || r == '\u200e' || r == '\u200f' ||
+		(r >= '\u202a' && r <= '\u202e') ||
+		(r >= '\u2066' && r <= '\u2069')
+}
 
 type Handler struct {
 	mu    *sync.Mutex
@@ -43,16 +99,16 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	add := func(a slog.Attr) bool {
 		switch a.Key {
 		case KeyTarget:
-			target = oneLine.Replace(a.Value.String())
+			target = sanitize(a.Value.String())
 		case KeyLabor:
-			labor = oneLine.Replace(a.Value.String())
+			labor = sanitize(a.Value.String())
 		case KeyPos:
-			pos = oneLine.Replace(a.Value.String())
+			pos = sanitize(a.Value.String())
 		case KeyStep:
-			step = oneLine.Replace(a.Value.String())
+			step = sanitize(a.Value.String())
 		case "":
 		default:
-			fmt.Fprintf(&rest, " %s=%s", a.Key, oneLine.Replace(a.Value.String()))
+			fmt.Fprintf(&rest, " %s=%s", sanitize(a.Key), sanitize(a.Value.String()))
 		}
 		return true
 	}
@@ -63,7 +119,7 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 
 	line := fmt.Sprintf("%s %-5s %s %s %s %s | %s%s\n",
 		r.Time.Format("15:04:05.000"), r.Level, fit(target, 8), fit(labor, 14), fit(pos, 5), fit(step, 22),
-		oneLine.Replace(r.Message), rest.String())
+		sanitize(r.Message), rest.String())
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	_, err := io.WriteString(h.w, line)

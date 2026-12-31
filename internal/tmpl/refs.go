@@ -2,8 +2,10 @@
 package tmpl
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"net/url"
@@ -16,13 +18,22 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// funcs adds pathescape for values placed in a URL path (text/template has
-// urlquery built in for query strings) and hex digests of a value, for APIs
-// keyed by a hash.
+// funcs adds URL escaping, cryptographic digests/HMAC, base64 encodings and
+// basic string helpers on top of text/template's built-ins (such as urlquery).
 var funcs = template.FuncMap{
 	"pathescape": url.PathEscape,
 	"sha256":     func(v any) string { h := sha256.Sum256([]byte(fmt.Sprint(v))); return hex.EncodeToString(h[:]) },
 	"sha512":     func(v any) string { h := sha512.Sum512([]byte(fmt.Sprint(v))); return hex.EncodeToString(h[:]) },
+	"hmac_sha256": func(key, v any) string {
+		mac := hmac.New(sha256.New, []byte(fmt.Sprint(key)))
+		_, _ = mac.Write([]byte(fmt.Sprint(v)))
+		return hex.EncodeToString(mac.Sum(nil))
+	},
+	"base64":    func(v any) string { return base64.StdEncoding.EncodeToString([]byte(fmt.Sprint(v))) },
+	"base64url": func(v any) string { return base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprint(v))) },
+	"lower":     func(v any) string { return strings.ToLower(fmt.Sprint(v)) },
+	"upper":     func(v any) string { return strings.ToUpper(fmt.Sprint(v)) },
+	"trim":      func(v any) string { return strings.TrimSpace(fmt.Sprint(v)) },
 }
 
 // parsed caches templates by source: configs never change at runtime, so

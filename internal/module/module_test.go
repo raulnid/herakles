@@ -52,3 +52,20 @@ func TestTransferRate(t *testing.T) {
 		t.Errorf("zero duration rate = %v", r)
 	}
 }
+
+func TestCheckHost(t *testing.T) {
+	if err := (&Env{}).CheckHost("anything.example"); err != nil {
+		t.Errorf("empty allowlist must allow all hosts: %v", err)
+	}
+	env := &Env{AllowedHosts: []string{"api.example.com", "*.storage.example.com", "127.0.0.1", "::1"}}
+	for _, ok := range []string{"api.example.com", "API.EXAMPLE.COM.", "eu.storage.example.com", "a.b.storage.example.com", "127.0.0.1", "::ffff:127.0.0.1", "::1"} {
+		if err := env.CheckHost(ok); err != nil {
+			t.Errorf("CheckHost(%q) failed unexpectedly: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"storage.example.com", "evilstorage.example.com", "other.example.com", "169.254.169.254"} {
+		if err := env.CheckHost(bad); err == nil {
+			t.Errorf("CheckHost(%q) succeeded, want rejection", bad)
+		}
+	}
+}

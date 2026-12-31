@@ -4,20 +4,34 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
 	"regexp"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
+
+// maxConfigBytes caps config file size so a misconfigured path cannot OOM the process.
+const maxConfigBytes = 10 << 20
 
 // VarName is the form of variable names, so they work as {{ .vars.name }}.
 var VarName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Load reads, decodes and structurally validates a config file.
 func Load(path string) (*Config, error) {
-	b, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxConfigBytes {
+		return nil, fmt.Errorf("config exceeds %d byte limit", maxConfigBytes)
 	}
 	return Parse(b)
 }
@@ -98,6 +112,14 @@ func (c *Config) validate() error {
 		if (t.TLS.CertFile == "") != (t.TLS.KeyFile == "") {
 			add("target %q: tls cert_file and key_file go together", t.Name)
 		}
+		if t.TLS.MinVersion != "" && t.TLS.MinVersion != "1.2" && t.TLS.MinVersion != "1.3" {
+			add("target %q: tls min_version %q must be \"1.2\" or \"1.3\"", t.Name, t.TLS.MinVersion)
+		}
+		for _, h := range t.AllowedHosts {
+			if err := validateAllowedHost(h); err != nil {
+				add("target %q: allowed_hosts %q: %v", t.Name, h, err)
+			}
+		}
 	}
 
 	if len(c.Labors) == 0 {
@@ -123,7 +145,57 @@ func (c *Config) validate() error {
 				add("labor %q: step %q: duplicate name", l.Name, s.Name)
 			}
 			steps[s.Name] = true
+			if s.Timeout < 0 {
+				add("labor %q: step %q: timeout must be >= 0", l.Name, s.Name)
+			}
+			if s.Retry != nil {
+				if s.Retry.Attempts < 1 || s.Retry.Attempts > MaxRetryAttempts {
+					add("labor %q: step %q: retry attempts must be between 1 and %d", l.Name, s.Name, MaxRetryAttempts)
+				}
+				delay := DefaultRetryDelay
+				if s.Retry.Delay != nil {
+					delay = *s.Retry.Delay
+				}
+				if delay < 0 {
+					add("labor %q: step %q: retry delay must be >= 0", l.Name, s.Name)
+				}
+				if s.Retry.MaxDelay < 0 {
+					add("labor %q: step %q: retry max_delay must be >= 0", l.Name, s.Name)
+				} else if s.Retry.MaxDelay > 0 && s.Retry.MaxDelay < delay {
+					add("labor %q: step %q: retry max_delay (%s) must be >= delay (%s)", l.Name, s.Name, s.Retry.MaxDelay, delay)
+				}
+			}
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func validateAllowedHost(pattern string) error {
+	p := strings.TrimSpace(pattern)
+	if p == "" || p != pattern {
+		return errors.New("must be non-empty without surrounding whitespace")
+	}
+	if strings.ContainsAny(p, " \t\r\n/@?#") {
+		return errors.New("must be a hostname, *.domain wildcard, or IP address")
+	}
+	if strings.HasPrefix(p, "*.") {
+		rest := strings.TrimSuffix(p[2:], ".")
+		if rest == "" || strings.Contains(rest, "*") || strings.HasPrefix(rest, ".") || strings.Contains(rest, ":") {
+			return errors.New("invalid wildcard pattern, want *.example.com")
+		}
+		if _, err := netip.ParseAddr(rest); err == nil {
+			return errors.New("wildcard cannot match an IP address")
+		}
+		return nil
+	}
+	if strings.Contains(p, "*") {
+		return errors.New("wildcards are only allowed as a leading *. prefix")
+	}
+	if _, err := netip.ParseAddr(strings.Trim(p, "[]")); err == nil {
+		return nil
+	}
+	if strings.Contains(p, ":") {
+		return errors.New("must not include a port")
+	}
+	return nil
 }

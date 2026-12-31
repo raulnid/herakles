@@ -99,22 +99,33 @@ func TestSchemaRejects(t *testing.T) {
 		"foreach bad name":   strings.Replace(base, "STEP", "{name: s, foreach: \"a b\", http: {}}", 1),
 		"all without path":   strings.Replace(base, "STEP", "{name: s, http: {capture: {a: {header: X, all: true}}}}", 1),
 		"key without cert":   strings.Replace(strings.Replace(base, "STEP", "{name: s, http: {}}", 1), "{name: dev}", "{name: dev, tls: {key_file: k.pem}}", 1),
+		"bad tls min_ver":    strings.Replace(strings.Replace(base, "STEP", "{name: s, http: {}}", 1), "{name: dev}", `{name: dev, tls: {min_version: "1.1"}}`, 1),
+		"empty hdr assert":   strings.Replace(base, "STEP", "{name: s, http: {assert: {headers: {X: {}}}}}", 1),
+		"bad hdr assert key": strings.Replace(base, "STEP", "{name: s, http: {assert: {headers: {X: {bogus: 1}}}}}", 1),
+		"retry zero":         strings.Replace(base, "STEP", "{name: s, retry: {attempts: 0}, http: {}}", 1),
+		"retry no attempts":  strings.Replace(base, "STEP", "{name: s, retry: {delay: 1s}, http: {}}", 1),
+		"dns no name":        strings.Replace(base, "STEP", "{name: s, dns: {type: A}}", 1),
+		"dns bad type":       strings.Replace(base, "STEP", "{name: s, dns: {name: a.example, type: PTR}}", 1),
+		"dns cap both":       strings.Replace(base, "STEP", "{name: s, dns: {name: a.example, capture: {x: {first: true, all: true}}}}", 1),
 	}
 	for name, src := range cases {
 		if err := validate(s, []byte(src)); err == nil {
 			t.Errorf("%s: schema accepted invalid config", name)
 		}
 	}
-	if err := validate(s, []byte(strings.Replace(base, "STEP", `{name: s, http: {assert: {status: ["{{ .vars.code }}"], size: "{{ .vars.up.size }}"}}}`, 1))); err != nil {
-		t.Errorf("templated fields rejected: %v", err)
+	if err := validate(s, []byte(strings.Replace(base, "STEP", `{name: s, dns: {name: api.example.com, type: A, server: "10.96.0.10:53", capture: {ips: {all: true}}, assert: {min_records: 1, matches: "^10\\."}}}`, 1))); err != nil {
+		t.Errorf("dns step rejected: %v", err)
 	}
-	if err := validate(s, []byte(strings.Replace(base, "STEP", "{name: s, http: {assert: {status: [200, 404], on_status: {404: {jsonpath: {$.m: x}}}}}}", 1))); err != nil {
-		t.Errorf("on_status rejected: %v", err)
+	if err := validate(s, []byte(strings.Replace(base, "STEP", `{name: s, timeout: 30s, retry: {attempts: 3, delay: 500ms, max_delay: 2s}, http: {assert: {status: ["{{ .vars.code }}"], size: "{{ .vars.up.size }}"}}}`, 1))); err != nil {
+		t.Errorf("templated/retry fields rejected: %v", err)
+	}
+	if err := validate(s, []byte(strings.Replace(base, "STEP", "{name: s, http: {follow_redirects: false, assert: {status: [200, 301, 404], headers: {X-CTO: nosniff, Location: {matches: \"^https://\"}, X-Powered-By: {absent: true}}, contains: ok, matches: \"^ok\", on_status: {404: {jsonpath: {$.m: x}, headers: {X-Err: {present: true}}, contains: nope}}}}}", 1))); err != nil {
+		t.Errorf("http assertions rejected: %v", err)
 	}
 	if err := validate(s, []byte(strings.Replace(base, "STEP", "{name: s, foreach: ids, http: {url: \"{{ .item }}\", capture: {ids: {jsonpath: $.a, all: true}}}}", 1))); err != nil {
 		t.Errorf("foreach rejected: %v", err)
 	}
-	mtls := strings.Replace(strings.Replace(base, "STEP", "{name: s, http: {}}", 1), "{name: dev}", "{name: dev, tls: {ca_file: ca.pem, cert_file: c.pem, key_file: k.pem}}", 1)
+	mtls := strings.Replace(strings.Replace(base, "STEP", "{name: s, http: {}}", 1), "{name: dev}", `{name: dev, allowed_hosts: [api.example.com, "*.s3.example.com"], tls: {ca_file: ca.pem, min_version: "1.3", cert_file: c.pem, key_file: k.pem}}`, 1)
 	if err := validate(s, []byte(mtls)); err != nil {
 		t.Errorf("mTLS target rejected: %v", err)
 	}

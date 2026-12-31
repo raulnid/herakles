@@ -24,6 +24,7 @@ import (
 	"github.com/raulnid/herakles/internal/junit"
 	"github.com/raulnid/herakles/internal/logfmt"
 	"github.com/raulnid/herakles/internal/metrics"
+	_ "github.com/raulnid/herakles/internal/modules/dnsstep"
 	_ "github.com/raulnid/herakles/internal/modules/httpstep"
 	_ "github.com/raulnid/herakles/internal/modules/tcpstep"
 )
@@ -95,6 +96,11 @@ func run(args []string, stderr io.Writer) int {
 	defer stop()
 	log := slog.New(logfmt.NewHandler(stderr, level))
 	slog.SetDefault(log)
+	for _, t := range cfg.Targets {
+		if t.TLS.InsecureSkipVerify {
+			slog.Warn("TLS certificate verification is disabled for target", "target", t.Name) //nolint:gosec // operator config, not user input
+		}
+	}
 	reg := prometheus.NewRegistry()
 	buildInfo := prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "herakles_build_info", Help: "Always 1; labels carry the herakles and Go versions.",
@@ -129,10 +135,21 @@ func run(args []string, stderr io.Writer) int {
 // the process is alive: probe results must not make Kubernetes restart it.
 func serve(ctx context.Context, stop func(), cfg *config.Config, reg *prometheus.Registry, runEngine func()) int {
 	mux := http.NewServeMux()
-	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
-	srv := &http.Server{Addr: cfg.Listen, Handler: mux,
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+	metricsHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{MaxRequestsInFlight: 8})
+	mux.Handle("GET /metrics", securityHeaders(metricsHandler))
+	mux.Handle("GET /health", securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, "ok\n")
+	})))
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+	}
 
 	failed := make(chan error, 1)
 	go func() {
@@ -156,6 +173,14 @@ func serve(ctx context.Context, stop func(), cfg *config.Config, reg *prometheus
 		slog.Info("herakles stopped")
 		return 0
 	}
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func writeReport(path string, rep *junit.Report) error {

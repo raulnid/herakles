@@ -3,13 +3,14 @@
 herakles treats its config as trusted: the operator's own input. It treats
 everything that comes back from the probed services as untrusted.
 
-- **Secrets stay out of the config and out of the output.** They are read from files or the environment. Variable values never reach the logger. Every error is masked for each secret, raw, URL-encoded and JSON-escaped.
-- **Client keys are secrets too.** `key_file` is read from disk every cycle and never logged: errors name the file, never its content.
+- **Secrets stay out of the config and out of the output.** They are read from files or the environment (bounded to 1 MiB). Variable values never reach the logger. Every error is masked for each secret (including nested objects and lists), raw, URL-encoded, JSON-escaped (with and without HTML escaping), base64-encoded, and derived Basic-Auth tokens.
+- **Client keys are secrets too.** `key_file` is read from disk every cycle (bounded to 1 MiB), wiped from its temporary PEM buffer after parsing, and never logged: errors name the file, never its content.
+- **Modern TLS by default.** TLS 1.2 is the floor for both `http` and `tcp` steps, and targets can require TLS 1.3 via `tls.min_version: "1.3"`. Targets with `insecure_skip_verify: true` emit a startup warning.
 - **No template injection.** Templates come only from the config and run once per step. A captured value that contains `{{ ... }}` stays literal text.
-- **No header injection.** Go rejects header values with line breaks, and herakles rejects them in multipart part headers.
-- **No log injection.** Every event is one line: line breaks in messages and attributes are replaced.
-- **No credential leaks on redirects.** Headers carrying secrets are dropped when a redirect leaves the host or downgrades from HTTPS to HTTP.
-- **Bounded work.** Every step has a timeout. Response bodies are streamed, and only 1 MiB (for JSONPath) or 200 bytes (for error messages) is kept. A panicking module fails its step, not the process.
+- **No header injection.** Go rejects header values with line breaks, and herakles rejects line breaks and NUL bytes in multipart field names, filenames, and content types.
+- **No log or terminal injection.** Every event is one line: line breaks, control characters (including ANSI escapes), Unicode line separators, and BiDi overrides in messages and attributes are sanitized.
+- **Redirect credential and SSRF guards.** Redirects only follow `http` and `https`. On a redirect to another host or an HTTPS-to-HTTP downgrade at any hop, `Authorization`, `Proxy-Authorization`, `Cookie`, `Referer`, and every header carrying a secret are stripped. Cross-host redirects from non-loopback/non-link-local origins to loopback, unspecified, or link-local (IMDS `169.254.169.254`) addresses are blocked both before and after DNS resolution. Steps can disable redirects with `follow_redirects: false`, and targets can restrict every request, redirect, TCP dial, and DNS query to an explicit `allowed_hosts` allowlist.
+- **Bounded work.** Every step has a timeout. Response headers are capped at 1 MiB, non-transfer response bodies at 1 MiB (stopping decompression bombs early), transfer bodies at 4 GiB (or `assert.size`), and error excerpts at 200 bytes. `/metrics` bounds concurrent scrapes (`MaxRequestsInFlight`) and sends `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. A panicking module fails its step, not the process.
 - **The container**, as shipped in the example manifests: static binary on distroless, non-root, read-only root filesystem, no capabilities, no service account token.
 
 ## Verifying releases

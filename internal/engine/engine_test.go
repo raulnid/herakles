@@ -28,20 +28,22 @@ import (
 type fake struct{}
 
 type fakeCfg struct {
-	Echo     string            `yaml:"echo"`
-	Fail     string            `yaml:"fail"`
-	Sleep    time.Duration     `yaml:"sleep"`
-	Set      map[string]string `yaml:"set"`
-	Secret   bool              `yaml:"secret"`
-	Transfer bool              `yaml:"transfer"`
-	Panic    bool              `yaml:"panic"`
-	Trace    bool              `yaml:"trace"` // record env.TraceParent instead of Echo
-	TLS      bool              `yaml:"tls"`   // record env.TLSConfig.InsecureSkipVerify
+	Echo      string            `yaml:"echo"`
+	Fail      string            `yaml:"fail"`
+	FailUntil int               `yaml:"fail_until"` // fail until this many calls have been made
+	Sleep     time.Duration     `yaml:"sleep"`
+	Set       map[string]string `yaml:"set"`
+	Secret    bool              `yaml:"secret"`
+	Transfer  bool              `yaml:"transfer"`
+	Panic     bool              `yaml:"panic"`
+	Trace     bool              `yaml:"trace"` // record env.TraceParent instead of Echo
+	TLS       bool              `yaml:"tls"`   // record env.TLSConfig.InsecureSkipVerify
 }
 
 var (
-	ranMu sync.Mutex
-	ran   []string
+	ranMu    sync.Mutex
+	ran      []string
+	fakeHits int
 )
 
 func init() { module.Register("fake", fake{}) }
@@ -77,6 +79,15 @@ func (fake) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	case <-ctx.Done():
 		return module.Result{Err: ctx.Err()}
 	}
+	if c.FailUntil > 0 {
+		ranMu.Lock()
+		fakeHits++
+		hit := fakeHits
+		ranMu.Unlock()
+		if hit < c.FailUntil {
+			return module.Result{Err: fmt.Errorf("not ready (%d)", hit)}
+		}
+	}
 	if c.Fail != "" {
 		return module.Result{Err: errors.New(c.Fail)}
 	}
@@ -92,6 +103,7 @@ func ranSteps() []string {
 	defer ranMu.Unlock()
 	out := slices.Clone(ran)
 	ran = nil
+	fakeHits = 0
 	return out
 }
 
@@ -687,5 +699,124 @@ labors:
 	e.Once(context.Background())
 	if s := rec.step("dev", "l", "sweep"); s.Status != Skipped {
 		t.Errorf("sweep: %+v", s)
+	}
+}
+
+func TestClientTLSDefaultMinVersion(t *testing.T) {
+	client, err := newClient(config.TLS{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := client.Transport.(*http.Transport).TLSClientConfig.MinVersion; got != tls.VersionTLS12 {
+		t.Errorf("MinVersion = %#x, want TLS 1.2 (%#x)", got, tls.VersionTLS12)
+	}
+	client13, err := newClient(config.TLS{MinVersion: "1.3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := client13.Transport.(*http.Transport).TLSClientConfig.MinVersion; got != tls.VersionTLS13 {
+		t.Errorf("MinVersion = %#x, want TLS 1.3 (%#x)", got, tls.VersionTLS13)
+	}
+}
+
+func TestClientTLSMinVersion13RejectsTLS12Server(t *testing.T) {
+	ca := testpki.NewCA(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	srv.TLS = &tls.Config{
+		MaxVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{ca.Issue(t, 1, time.Now().Add(time.Hour)).TLS},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, ca.PEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c12, err := newClient(config.TLS{CAFile: caFile, MinVersion: "1.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c12.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("TLS 1.2 client should connect to TLS 1.2 server: %v", err)
+	}
+	resp.Body.Close()
+
+	c13, err := newClient(config.TLS{CAFile: caFile, MinVersion: "1.3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := c13.Get(srv.URL); err == nil {
+		resp.Body.Close()
+		t.Error("TLS 1.3 min_version must reject a TLS 1.2-only server")
+	}
+}
+
+func TestRedirectDialContextBlocksSSRF(t *testing.T) {
+	client, err := newClient(config.TLS{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := client.Transport.(*http.Transport).DialContext
+	ctx := module.WithRedirectPolicy(context.Background(), module.RedirectPolicy{})
+	for _, addr := range []string{"127.0.0.1:80", "169.254.169.254:80", "localhost:80", "[::ffff:169.254.169.254]:80"} {
+		conn, err := dial(ctx, "tcp", addr)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "blocked") {
+			t.Errorf("DialContext(%s) = %v, want blocked error", addr, err)
+		}
+	}
+}
+
+func TestStepTimeoutAndRetry(t *testing.T) {
+	// Per-step timeout overrides global step_timeout in both directions.
+	e, rec := setup(t, `
+step_timeout: 50ms
+targets: [{name: dev}]
+labors:
+  - name: l
+    steps:
+      - {name: slow-ok, timeout: 500ms, fake: {sleep: 120ms}}
+      - {name: tight-fail, timeout: 20ms, optional: true, fake: {sleep: 200ms}}
+      - {name: poll-ok, retry: {attempts: 4, delay: 10ms, max_delay: 25ms}, fake: {fail_until: 3, set: {ready: "yes"}}}
+      - {name: poll-fail, retry: {attempts: 3, delay: 5ms}, fake: {fail: "still pending"}}
+`)
+	if e.Once(context.Background()) {
+		t.Error("Once = true, want false because poll-fail exhausted attempts")
+	}
+	if s := rec.step("dev", "l", "slow-ok"); s.Status != OK {
+		t.Errorf("slow-ok should pass with per-step timeout: %+v", s)
+	}
+	if s := rec.step("dev", "l", "tight-fail"); s.Status != Failed || !strings.Contains(s.Reason, "timeout after 20ms") {
+		t.Errorf("tight-fail = %+v", s)
+	}
+	if s := rec.step("dev", "l", "poll-ok"); s.Status != OK || !slices.Equal(s.Captured, []string{"ready"}) {
+		t.Errorf("poll-ok should pass on attempt 3: %+v", s)
+	}
+	if s := rec.step("dev", "l", "poll-fail"); s.Status != Failed || s.Reason != "after 3 attempts: still pending" {
+		t.Errorf("poll-fail = %+v", s)
+	}
+}
+
+func TestRetryCancelledOnShutdown(t *testing.T) {
+	e, rec := setup(t, `
+targets: [{name: dev}]
+labors:
+  - name: l
+    steps:
+      - {name: wait, retry: {attempts: 5, delay: 5s}, fake: {fail: "transient"}}
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	e.Once(ctx)
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("retry delay did not cancel on shutdown: took %s", took)
+	}
+	if s := rec.step("dev", "l", "wait"); s.Status != Skipped || s.Reason != "shutting down" {
+		t.Errorf("wait = %+v, want skipped shutting down", s)
 	}
 }

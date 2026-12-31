@@ -121,3 +121,15 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowedHosts(t *testing.T) {
+	addr := listen(t, nil)
+	res := Module{}.Run(context.Background(), &Config{Addr: addr}, &module.Env{AllowedHosts: []string{"db.internal"}})
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "allowed_hosts") {
+		t.Errorf("disallowed tcp host err = %v, want allowed_hosts error", res.Err)
+	}
+	res = Module{}.Run(context.Background(), &Config{Addr: addr}, &module.Env{AllowedHosts: []string{"127.0.0.1"}})
+	if res.Err != nil {
+		t.Errorf("allowed tcp host failed: %v", res.Err)
+	}
+}

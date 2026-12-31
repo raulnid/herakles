@@ -201,8 +201,14 @@ func (b *Body) writeParts(mw *multipart.Writer, streams map[*payload.Spec]*paylo
 		if p.Payload != nil {
 			filename, ctype = cmp.Or(filename, p.Payload.Filename()), cmp.Or(ctype, p.Payload.ContentType())
 		}
-		if strings.ContainsAny(ctype, "\r\n") {
-			return fmt.Errorf("multipart %q: content type contains a line break", name)
+		if strings.ContainsAny(name, "\r\n\x00") {
+			return errors.New("multipart field name contains a line break or NUL")
+		}
+		if strings.ContainsAny(filename, "\r\n\x00") {
+			return fmt.Errorf("multipart %q: filename contains a line break or NUL", name)
+		}
+		if strings.ContainsAny(ctype, "\r\n\x00") {
+			return fmt.Errorf("multipart %q: content type contains a line break or NUL", name)
 		}
 		var w io.Writer
 		var err error

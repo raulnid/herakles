@@ -54,6 +54,11 @@
       "properties": {
         "name": { "type": "string", "description": "Value of the target label on every metric." },
         "safe": { "type": "boolean", "description": "Skip every step marked mutating: the same labors probe production read-only." },
+        "allowed_hosts": {
+          "type": "array",
+          "description": "Optional egress allowlist of hostnames, *.domain wildcards, or IP literals this target may contact (including redirects).",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "vars": { "$ref": "#/$defs/vars" },
         "tls": {
           "type": "object",
@@ -61,6 +66,7 @@
           "properties": {
             "ca_file": { "type": "string", "description": "PEM bundle added to the system roots, read every cycle." },
             "insecure_skip_verify": { "type": "boolean", "description": "Do not verify server certificates." },
+            "min_version": { "type": "string", "enum": ["1.2", "1.3"], "description": "Minimum TLS version. Default 1.2." },
             "cert_file": { "type": "string", "description": "PEM client certificate for mTLS, read every cycle. Requires key_file." },
             "key_file": { "type": "string", "description": "PEM private key of cert_file, read every cycle. Never logged." }
           },
@@ -83,6 +89,17 @@
         }
       }
     },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attempts"],
+      "description": "Retry a failing step, for eventual consistency or polling async jobs.",
+      "properties": {
+        "attempts": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Total attempts including the first." },
+        "delay": { "$ref": "#/$defs/duration", "description": "Wait between failed attempts. Default 1s." },
+        "max_delay": { "$ref": "#/$defs/duration", "description": "When set (>= delay), doubles delay after each attempt up to this cap." }
+      }
+    },
     "step": {
       "type": "object",
       "additionalProperties": false,
@@ -94,10 +111,51 @@
         "optional": { "type": "boolean", "description": "A failure is recorded but the labor goes on." },
         "mutating": { "type": "boolean", "description": "The step writes; it is skipped on safe targets." },
         "foreach": { "$ref": "#/$defs/ident", "description": "A list variable, e.g. a capture with all: true. The step runs once per item, read as {{ .item }}." },
+        "timeout": { "$ref": "#/$defs/duration", "description": "Time limit for this step, overriding step_timeout and transfer_timeout." },
+        "retry": { "$ref": "#/$defs/retry" },
         "http": { "$ref": "#/$defs/http" },
-        "tcp": { "$ref": "#/$defs/tcp" }
+        "tcp": { "$ref": "#/$defs/tcp" },
+        "dns": { "$ref": "#/$defs/dns" }
       },
-      "oneOf": [{ "required": ["http"] }, { "required": ["tcp"] }]
+      "oneOf": [{ "required": ["http"] }, { "required": ["tcp"] }, { "required": ["dns"] }]
+    },
+    "dns": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "description": "Resolve DNS records (A, AAAA, CNAME, TXT, MX, SRV), assert answers, and capture records for later steps.",
+      "properties": {
+        "name": { "type": "string", "description": "Domain name to query." },
+        "type": {
+          "description": "Record type. Default A.",
+          "anyOf": [{ "enum": ["A", "AAAA", "CNAME", "TXT", "MX", "SRV", "a", "aaaa", "cname", "txt", "mx", "srv"] }, { "$ref": "#/$defs/template" }]
+        },
+        "server": { "type": "string", "description": "Optional custom DNS server as host:port." },
+        "capture": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/ident" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "first": { "const": true, "description": "First sorted record as a string." },
+              "all": { "const": true, "description": "Every sorted record as a list, for foreach." },
+              "secret": { "type": "boolean" }
+            },
+            "oneOf": [{ "required": ["first"] }, { "required": ["all"] }]
+          }
+        },
+        "assert": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min_records": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "$ref": "#/$defs/template" }] },
+            "equals": { "type": "string", "description": "At least one record must equal this string." },
+            "contains": { "type": "string", "description": "At least one record must contain this substring." },
+            "matches": { "type": "string", "description": "At least one record must match this RE2 regexp." }
+          }
+        }
+      }
     },
     "tcp": {
       "type": "object",
@@ -118,6 +176,10 @@
       "properties": {
         "method": { "type": "string", "description": "Default GET.", "examples": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
         "url": { "type": "string" },
+        "follow_redirects": {
+          "description": "Whether to follow 3xx redirects (up to 10). Default true. Set false to inspect redirect responses directly.",
+          "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/template" }]
+        },
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
         "body": { "$ref": "#/$defs/body" },
         "capture": {
@@ -190,6 +252,23 @@
       "oneOf": [{ "required": ["jsonpath"] }, { "required": ["header"] }, { "required": ["status"] }],
       "dependentRequired": { "all": ["jsonpath"] }
     },
+    "headerAssert": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "equals": { "type": "string" },
+            "contains": { "type": "string" },
+            "matches": { "type": "string" },
+            "present": { "const": true },
+            "absent": { "const": true }
+          }
+        }
+      ]
+    },
     "assert": {
       "type": "object",
       "additionalProperties": false,
@@ -199,7 +278,14 @@
           "description": "Accepted status codes; replaces the 2xx default. [401, 403] checks a request is rejected.",
           "items": { "anyOf": [{ "type": "integer", "minimum": 100, "maximum": 599 }, { "$ref": "#/$defs/template" }] }
         },
+        "headers": {
+          "type": "object",
+          "description": "Response header checks: exact string or {equals, contains, matches, present, absent}.",
+          "additionalProperties": { "$ref": "#/$defs/headerAssert" }
+        },
         "jsonpath": { "type": "object", "description": "JSONPath -> expected value.", "additionalProperties": true },
+        "contains": { "type": "string", "description": "Substring required in the response body (up to 1 MiB)." },
+        "matches": { "type": "string", "description": "RE2 regular expression required to match the response body (up to 1 MiB)." },
         "sha256": {
           "description": "Expected SHA-256 (hex) of the response body, e.g. {{ .vars.upload.sha256 }} or a captured value.",
           "anyOf": [{ "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }, { "$ref": "#/$defs/template" }]
@@ -217,7 +303,12 @@
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,
-            "properties": { "jsonpath": { "type": "object", "description": "JSONPath -> expected value.", "additionalProperties": true } }
+            "properties": {
+              "headers": { "type": "object", "additionalProperties": { "$ref": "#/$defs/headerAssert" } },
+              "jsonpath": { "type": "object", "description": "JSONPath -> expected value.", "additionalProperties": true },
+              "contains": { "type": "string" },
+              "matches": { "type": "string" }
+            }
           }
         }
       }

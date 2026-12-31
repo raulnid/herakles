@@ -1,6 +1,7 @@
 package tmpl
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"text/template"
@@ -38,10 +39,8 @@ func Render(n *yaml.Node, data map[string]any) (*yaml.Node, error) {
 			return err
 		}
 		s.Value = b.String()
-		if v, ok := soleValue(t, data); ok {
-			if _, isStr := v.(string); !isStr {
-				s.Tag, s.Style = "", 0 // let YAML resolve the number or bool again
-			}
+		if v, ok := soleValue(t, data); ok && isScalarNonString(v) {
+			s.Tag, s.Style = "", 0 // let YAML resolve the number or bool again
 		}
 		return nil
 	})
@@ -49,6 +48,15 @@ func Render(n *yaml.Node, data map[string]any) (*yaml.Node, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+func isScalarNonString(v any) bool {
+	switch v.(type) {
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
+		return true
+	default:
+		return false
+	}
 }
 
 // clone deep-copies n, inlining aliases so they render too.

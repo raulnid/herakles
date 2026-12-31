@@ -66,6 +66,18 @@ func TestParseErrors(t *testing.T) {
 		"step name missing":   {"targets: [{name: dev}]\nlabors: [{name: l, steps: [{http: {}}]}]", "name is required"},
 		"cert without key":    {"targets: [{name: dev, tls: {cert_file: c.pem}}]\nlabors: [{name: l, steps: [{name: s, http: {}}]}]", "cert_file and key_file go together"},
 		"missing pair is ok":  {"targets: [{name: dev, tls: {cert_file: /nonexistent/c.pem, key_file: /nonexistent/k.pem}}]\nlabors: [{name: l, steps: [{name: s, http: {}}]}]", ""},
+		"bad tls min_version": {"targets: [{name: dev, tls: {min_version: \"1.0\"}}]\nlabors: [{name: l, steps: [{name: s, http: {}}]}]", `min_version "1.0" must be`},
+		"tls min_version 1.3": {"targets: [{name: dev, tls: {min_version: \"1.3\"}}]\nlabors: [{name: l, steps: [{name: s, http: {}}]}]", ""},
+		"allowed_hosts valid": {"targets: [{name: dev, allowed_hosts: [api.example.com, \"*.s3.example.com\", \"127.0.0.1\", \"::1\"]}]\nlabors: [{name: l, steps: [{name: s, http: {}}]}]", ""},
+		"allowed_hosts port":  {"targets: [{name: dev, allowed_hosts: [\"api.example.com:443\"]}]\nlabors: [{name: l, steps: [{name: s, http: {}}]}]", "must not include a port"},
+		"allowed_hosts wild":  {"targets: [{name: dev, allowed_hosts: [\"a.*.example.com\"]}]\nlabors: [{name: l, steps: [{name: s, http: {}}]}]", "leading *. prefix"},
+		"allowed_hosts empty": {"targets: [{name: dev, allowed_hosts: [\"\"]}]\nlabors: [{name: l, steps: [{name: s, http: {}}]}]", "non-empty"},
+		"step neg timeout":    {"targets: [{name: dev}]\nlabors: [{name: l, steps: [{name: s, timeout: -1s, http: {}}]}]", "timeout must be >= 0"},
+		"step retry zero":     {"targets: [{name: dev}]\nlabors: [{name: l, steps: [{name: s, retry: {attempts: 0}, http: {}}]}]", "retry attempts must be between 1 and"},
+		"step retry high":     {"targets: [{name: dev}]\nlabors: [{name: l, steps: [{name: s, retry: {attempts: 101}, http: {}}]}]", "retry attempts must be between 1 and"},
+		"step retry max<del":  {"targets: [{name: dev}]\nlabors: [{name: l, steps: [{name: s, retry: {attempts: 3, delay: 5s, max_delay: 1s}, http: {}}]}]", "max_delay"},
+		"step retry unknown":  {"targets: [{name: dev}]\nlabors: [{name: l, steps: [{name: s, retry: {attempts: 2, bogus: 1}, http: {}}]}]", "field bogus not found in retry"},
+		"step retry valid":    {"targets: [{name: dev}]\nlabors: [{name: l, steps: [{name: s, timeout: 5s, retry: {attempts: 3, delay: 100ms, max_delay: 1s}, http: {}}]}]", ""},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

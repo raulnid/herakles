@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,9 +14,13 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 
 	"github.com/raulnid/herakles/internal/module"
 	"github.com/raulnid/herakles/internal/vars"
@@ -24,12 +29,13 @@ import (
 func init() { module.Register("http", Module{}) }
 
 type Config struct {
-	Method  string             `yaml:"method"`
-	URL     string             `yaml:"url"`
-	Headers map[string]string  `yaml:"headers"`
-	Body    *Body              `yaml:"body"`
-	Capture map[string]Capture `yaml:"capture"`
-	Assert  Assert             `yaml:"assert"`
+	Method          string             `yaml:"method"`
+	URL             string             `yaml:"url"`
+	FollowRedirects *bool              `yaml:"follow_redirects"` // default true; false returns 3xx responses directly
+	Headers         map[string]string  `yaml:"headers"`
+	Body            *Body              `yaml:"body"`
+	Capture         map[string]Capture `yaml:"capture"`
+	Assert          Assert             `yaml:"assert"`
 }
 
 // Capture stores one value of the response in a variable. Exactly one of
@@ -45,9 +51,12 @@ type Capture struct {
 type Assert struct {
 	// Status lists accepted codes. Empty means any 2xx. Use it for expected
 	// failures too: [401, 403] checks that a request is rejected.
-	Status   []int          `yaml:"status"`
-	JSONPath map[string]any `yaml:"jsonpath"` // path -> expected value
-	Size     *int64         `yaml:"size"`     // response body length in bytes
+	Status   []int                   `yaml:"status"`
+	Headers  map[string]HeaderAssert `yaml:"headers"`  // header name -> check
+	JSONPath map[string]any          `yaml:"jsonpath"` // path -> expected value
+	Contains string                  `yaml:"contains"` // substring required in response body (up to 1 MiB)
+	Matches  string                  `yaml:"matches"`  // RE2 regexp required to match response body (up to 1 MiB)
+	Size     *int64                  `yaml:"size"`     // response body length in bytes
 	// The body's SHA-256 is checked against SHA256 (hex, usually the
 	// {{ .vars.upload.sha256 }} of a payload or a captured value) and/or
 	// against the digest the server sends in the SHA256Header response
@@ -60,7 +69,57 @@ type Assert struct {
 }
 
 type StatusAssert struct {
-	JSONPath map[string]any `yaml:"jsonpath"`
+	Headers  map[string]HeaderAssert `yaml:"headers"`
+	JSONPath map[string]any          `yaml:"jsonpath"`
+	Contains string                  `yaml:"contains"`
+	Matches  string                  `yaml:"matches"`
+}
+
+// HeaderAssert checks one response header. In YAML it accepts either a plain
+// string (exact match) or a mapping with equals, contains, matches, present
+// or absent.
+type HeaderAssert struct {
+	Equals   *string `yaml:"equals"`
+	Contains string  `yaml:"contains"`
+	Matches  string  `yaml:"matches"`
+	Present  bool    `yaml:"present"`
+	Absent   bool    `yaml:"absent"`
+}
+
+func (h *HeaderAssert) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		var s string
+		if err := n.Decode(&s); err != nil {
+			return err
+		}
+		h.Equals = &s
+		return nil
+	}
+	if n.Kind != yaml.MappingNode {
+		return fmt.Errorf("line %d: header assert must be a string or mapping", n.Line)
+	}
+	for i := 0; i < len(n.Content); i += 2 {
+		k, v := n.Content[i], n.Content[i+1]
+		var err error
+		switch k.Value {
+		case "equals":
+			err = v.Decode(&h.Equals)
+		case "contains":
+			err = v.Decode(&h.Contains)
+		case "matches":
+			err = v.Decode(&h.Matches)
+		case "present":
+			err = v.Decode(&h.Present)
+		case "absent":
+			err = v.Decode(&h.Absent)
+		default:
+			return fmt.Errorf("line %d: field %s not found in header assert", k.Line, k.Value)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type Module struct{}
@@ -88,6 +147,11 @@ func (c *Config) hashes() bool { return c.Assert.SHA256 != "" || c.Assert.SHA256
 func (Module) Validate(cfg any) error {
 	c := cfg.(*Config)
 	var errs []error
+	if c.URL != "" && !module.Templated(c.URL) {
+		if err := validateURL(c.URL); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if err := c.Body.validate(); err != nil {
 		errs = append(errs, err)
 	}
@@ -115,12 +179,25 @@ func (Module) Validate(cfg any) error {
 			errs = append(errs, fmt.Errorf("assert sha256 %q: want 64 hex characters", s))
 		}
 	}
+	errs = append(errs, validateHeaders("assert", c.Assert.Headers)...)
 	errs = append(errs, validatePaths("assert", c.Assert.JSONPath)...)
+	if c.Assert.Matches != "" && !module.Templated(c.Assert.Matches) {
+		if _, err := compileRegex(c.Assert.Matches); err != nil {
+			errs = append(errs, fmt.Errorf("assert matches %q: %w", c.Assert.Matches, err))
+		}
+	}
 	for code, sa := range c.Assert.OnStatus {
 		if !slices.Contains(c.Assert.Status, code) && (len(c.Assert.Status) > 0 || code/100 != 2) {
 			errs = append(errs, fmt.Errorf("assert on_status %d: not an accepted status", code))
 		}
-		errs = append(errs, validatePaths(fmt.Sprintf("assert on_status %d", code), sa.JSONPath)...)
+		where := fmt.Sprintf("assert on_status %d", code)
+		errs = append(errs, validateHeaders(where, sa.Headers)...)
+		errs = append(errs, validatePaths(where, sa.JSONPath)...)
+		if sa.Matches != "" && !module.Templated(sa.Matches) {
+			if _, err := compileRegex(sa.Matches); err != nil {
+				errs = append(errs, fmt.Errorf("%s matches %q: %w", where, sa.Matches, err))
+			}
+		}
 	}
 	for _, s := range c.Assert.Status {
 		if s != 0 && (s < 100 || s > 599) { // 0: templated, unknown until run time
@@ -128,6 +205,27 @@ func (Module) Validate(cfg any) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func validateHeaders(where string, m map[string]HeaderAssert) []error {
+	var errs []error
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		ha := m[name]
+		hasMatch := ha.Equals != nil || ha.Contains != "" || ha.Matches != "" || ha.Present
+		if !hasMatch && !ha.Absent {
+			errs = append(errs, fmt.Errorf("%s header %q: set one of equals, contains, matches, present or absent", where, name))
+			continue
+		}
+		if ha.Absent && hasMatch {
+			errs = append(errs, fmt.Errorf("%s header %q: absent cannot be combined with other checks", where, name))
+		}
+		if ha.Matches != "" && !module.Templated(ha.Matches) {
+			if _, err := compileRegex(ha.Matches); err != nil {
+				errs = append(errs, fmt.Errorf("%s header %q matches %q: %w", where, name, ha.Matches, err))
+			}
+		}
+	}
+	return errs
 }
 
 func validatePaths(where string, m map[string]any) []error {
@@ -158,8 +256,14 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	}
 	tr := &tracer{}
 	method := cmp.Or(strings.ToUpper(c.Method), http.MethodGet)
+	if err := validateURL(c.URL); err != nil {
+		return module.Result{Err: err}
+	}
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, tr.clientTrace()), method, c.URL, reqBody)
 	if err != nil {
+		return module.Result{Err: err}
+	}
+	if err := env.CheckHost(req.URL.Hostname()); err != nil {
 		return module.Result{Err: err}
 	}
 	req.ContentLength = body.length
@@ -173,14 +277,20 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	for k, v := range c.Headers {
 		req.Header.Set(k, v)
 	}
+	basicSecrets := derivedBasicSecrets(req.Header, env.Vars)
 
 	tr.begin()
-	resp, err := withSafeRedirects(env).Do(req)
+	follow := c.FollowRedirects == nil || *c.FollowRedirects
+	resp, err := withSafeRedirects(env, follow).Do(req)
 	if err != nil {
-		return module.Result{Err: err, Phases: tr.phases(time.Now())}
+		return module.Result{Err: redactExtra(err, basicSecrets), Phases: tr.phases(time.Now())}
 	}
 	defer resp.Body.Close()
-	rb, readErr := readBody(resp.Body, c.needsJSON(), c.hashes(), c.downloads())
+	var expectedSize int64
+	if c.Assert.Size != nil {
+		expectedSize = *c.Assert.Size
+	}
+	rb, readErr := readBody(resp.Body, c.needsBody(), c.hashes(), c.downloads(), expectedSize)
 	res := module.Result{Phases: tr.phases(time.Now()), Cert: module.FirstToExpire(resp.TLS)}
 	if body.uploads {
 		n, firstRead := body.stats()
@@ -190,28 +300,30 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 		res.Transfers = append(res.Transfers, module.Transfer{Direction: "download", Bytes: rb.size, Duration: res.Phases["transfer"]})
 	}
 	if readErr != nil {
-		res.Err = fmt.Errorf("reading response body: %w", readErr)
+		res.Err = redactExtra(fmt.Errorf("reading response body: %w", readErr), basicSecrets)
 		return res
 	}
 	if res.Captured, res.Err = c.check(resp, rb); res.Err != nil {
+		res.Err = redactExtra(res.Err, basicSecrets)
 		return res
 	}
 	outs, err := body.outputs()
 	if err != nil {
-		res.Err = err
+		res.Err = redactExtra(err, basicSecrets)
 		return res
 	}
 	maps.Copy(res.Captured, outs)
 	return res
 }
 
-// needsJSON reports whether the body may be parsed as JSON, so it is kept.
-func (c *Config) needsJSON() bool {
-	if len(c.Assert.JSONPath) > 0 || c.capturesJSON() {
+// needsBody reports whether the body prefix (up to 1 MiB) must be retained
+// for JSONPath or text/regex assertions.
+func (c *Config) needsBody() bool {
+	if len(c.Assert.JSONPath) > 0 || c.Assert.Contains != "" || c.Assert.Matches != "" || c.capturesJSON() {
 		return true
 	}
 	for _, sa := range c.Assert.OnStatus {
-		if len(sa.JSONPath) > 0 {
+		if len(sa.JSONPath) > 0 || sa.Contains != "" || sa.Matches != "" {
 			return true
 		}
 	}
@@ -256,15 +368,45 @@ func (c *Config) check(resp *http.Response, rb *respBody) (map[string]vars.Value
 		}
 	}
 
-	onStatus := c.Assert.OnStatus[resp.StatusCode].JSONPath
+	onStatus := c.Assert.OnStatus[resp.StatusCode]
+	for _, hdrs := range []map[string]HeaderAssert{c.Assert.Headers, onStatus.Headers} {
+		if err := checkHeaders(resp.Header, hdrs); err != nil {
+			return nil, err
+		}
+	}
+	for _, check := range []struct{ contains, matches string }{
+		{c.Assert.Contains, c.Assert.Matches},
+		{onStatus.Contains, onStatus.Matches},
+	} {
+		if check.contains == "" && check.matches == "" {
+			continue
+		}
+		text, err := rb.text()
+		if err != nil {
+			return nil, err
+		}
+		if check.contains != "" && !strings.Contains(text, check.contains) {
+			return nil, fmt.Errorf("assert body does not contain %q%s", check.contains, rb.excerpt())
+		}
+		if check.matches != "" {
+			re, err := compileRegex(check.matches)
+			if err != nil {
+				return nil, fmt.Errorf("assert matches %q: %w", check.matches, err)
+			}
+			if !re.MatchString(text) {
+				return nil, fmt.Errorf("assert body does not match %q%s", check.matches, rb.excerpt())
+			}
+		}
+	}
+
 	var doc any
-	if len(c.Assert.JSONPath) > 0 || len(onStatus) > 0 || c.capturesJSON() {
+	if len(c.Assert.JSONPath) > 0 || len(onStatus.JSONPath) > 0 || c.capturesJSON() {
 		var err error
 		if doc, err = rb.json(); err != nil {
 			return nil, fmt.Errorf("%w%s", err, rb.excerpt())
 		}
 	}
-	for _, want := range []map[string]any{c.Assert.JSONPath, onStatus} {
+	for _, want := range []map[string]any{c.Assert.JSONPath, onStatus.JSONPath} {
 		for _, path := range slices.Sorted(maps.Keys(want)) {
 			got, err := first(doc, path)
 			if err != nil {
@@ -305,30 +447,168 @@ func (c *Config) check(resp *http.Response, rb *respBody) (map[string]vars.Value
 	return captured, nil
 }
 
-// withSafeRedirects shares the cycle's transport and cookies but, on a
-// redirect to another host or an HTTPS-to-HTTP downgrade, drops every header
-// that carries a secret. Go itself only drops Authorization and Cookie, so a
-// custom X-Api-Key header would otherwise follow the redirect.
-func withSafeRedirects(env *module.Env) *http.Client {
+func checkHeaders(h http.Header, want map[string]HeaderAssert) error {
+	for _, name := range slices.Sorted(maps.Keys(want)) {
+		ha := want[name]
+		vals := h.Values(name)
+		if ha.Absent {
+			if len(vals) > 0 {
+				return fmt.Errorf("assert header %s = %q, want absent", name, vals[0])
+			}
+			continue
+		}
+		if len(vals) == 0 {
+			return fmt.Errorf("assert header %s not in response", name)
+		}
+		if ha.Equals != nil && !slices.Contains(vals, *ha.Equals) {
+			return fmt.Errorf("assert header %s = %q, want %q", name, vals[0], *ha.Equals)
+		}
+		if ha.Contains != "" && !slices.ContainsFunc(vals, func(v string) bool { return strings.Contains(v, ha.Contains) }) {
+			return fmt.Errorf("assert header %s = %q, does not contain %q", name, vals[0], ha.Contains)
+		}
+		if ha.Matches != "" {
+			re, err := compileRegex(ha.Matches)
+			if err != nil {
+				return fmt.Errorf("assert header %s matches %q: %w", name, ha.Matches, err)
+			}
+			if !slices.ContainsFunc(vals, re.MatchString) {
+				return fmt.Errorf("assert header %s = %q, does not match %q", name, vals[0], ha.Matches)
+			}
+		}
+	}
+	return nil
+}
+
+// withSafeRedirects shares the cycle's transport and cookies but guards
+// against credential leaks and redirect SSRF:
+//   - when follow is false, returns the 3xx response without following;
+//   - only http and https schemes are followed;
+//   - on a redirect to another host or an HTTPS-to-HTTP downgrade at any hop,
+//     auth/cookie/referer headers and any header carrying a tracked secret
+//     are stripped;
+//   - cross-host redirects to loopback, unspecified, or link-local (IMDS)
+//     addresses are blocked unless the origin itself targeted one.
+func withSafeRedirects(env *module.Env, follow bool) *http.Client {
 	c := *env.HTTPClient
+	if !follow {
+		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		return &c
+	}
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
 		}
-		sameHost := req.URL.Host == via[0].URL.Host
-		downgraded := via[0].URL.Scheme == "https" && req.URL.Scheme != "https"
-		if env.Vars == nil || (sameHost && !downgraded) {
-			return nil
+		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+			return fmt.Errorf("redirect to unsupported scheme %q blocked", req.URL.Scheme)
 		}
-		for k, vs := range req.Header {
-			for _, v := range vs {
-				if env.Vars.Redact(v) != v {
-					req.Header.Del(k)
-					break
+		if err := env.CheckHost(req.URL.Hostname()); err != nil {
+			return fmt.Errorf("redirect blocked: %w", err)
+		}
+		sameHost := strings.EqualFold(req.URL.Host, via[0].URL.Host)
+		downgraded := false
+		for _, prev := range via {
+			if prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
+				downgraded = true
+				break
+			}
+		}
+		if !sameHost {
+			policy := module.RedirectPolicy{
+				AllowLoopback:  module.IsLoopbackHost(via[0].URL.Hostname()),
+				AllowLinkLocal: module.IsLinkLocalHost(via[0].URL.Hostname()),
+			}
+			if err := checkRedirectHost(req.URL.Hostname(), policy); err != nil {
+				return err
+			}
+			// Propagate policy into the request context so the transport's
+			// DialContext also enforces it after DNS resolution.
+			*req = *req.WithContext(module.WithRedirectPolicy(req.Context(), policy))
+		}
+		if !sameHost || downgraded {
+			for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie", "Cookie2", "Referer"} {
+				req.Header.Del(h)
+			}
+			if env.Vars != nil {
+				for k, vs := range req.Header {
+					for _, v := range vs {
+						if env.Vars.Redact(v) != v {
+							req.Header.Del(k)
+							break
+						}
+					}
 				}
 			}
 		}
 		return nil
 	}
 	return &c
+}
+
+func validateURL(raw string) error {
+	if raw == "" {
+		return errors.New("url is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("url: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("url %q: want http or https URL with host", raw)
+	}
+	return nil
+}
+
+func checkRedirectHost(host string, p module.RedirectPolicy) error {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if (h == "localhost" || strings.HasSuffix(h, ".localhost")) && !p.AllowLoopback {
+		return fmt.Errorf("redirect to loopback host %q blocked", host)
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return module.CheckRedirectAddr(addr, p)
+	}
+	return nil
+}
+
+// derivedBasicSecrets collects Base64 tokens sent in Basic auth headers whose
+// decoded payload contains a tracked secret (e.g. "user:secret", whose base64
+// differs from base64(secret) due to alignment).
+func derivedBasicSecrets(h http.Header, v *vars.Vars) []string {
+	if v == nil {
+		return nil
+	}
+	var out []string
+	for _, name := range []string{"Authorization", "Proxy-Authorization"} {
+		for _, val := range h.Values(name) {
+			fields := strings.Fields(val)
+			if len(fields) != 2 || !strings.EqualFold(fields[0], "basic") {
+				continue
+			}
+			raw, err := base64.StdEncoding.DecodeString(fields[1])
+			if err != nil {
+				continue
+			}
+			if decoded := string(raw); v.Redact(decoded) != decoded && !slices.Contains(out, fields[1]) {
+				out = append(out, fields[1])
+			}
+		}
+	}
+	return out
+}
+
+func redactExtra(err error, extras []string) error {
+	if err == nil || len(extras) == 0 {
+		return err
+	}
+	s := err.Error()
+	changed := false
+	for _, tok := range extras {
+		if strings.Contains(s, tok) {
+			s = strings.ReplaceAll(s, tok, "***")
+			changed = true
+		}
+	}
+	if !changed {
+		return err
+	}
+	return errors.New(s)
 }

@@ -54,6 +54,9 @@ in every field of a step config:
 | `{{ .vars.id \| pathescape }}` | The value escaped for a URL path segment. |
 | `{{ .vars.q \| urlquery }}` | The value escaped for a query string. |
 | `{{ .vars.id \| sha256 }}`, `sha512` | The hex digest of the value, for APIs keyed by a hash. |
+| `{{ .vars.body \| hmac_sha256 .vars.key }}` | Hex HMAC-SHA256 signature (also callable as `hmac_sha256 key value`). |
+| `{{ .vars.v \| base64 }}`, `base64url` | Standard or unpadded URL-safe Base64 encoding (e.g. for Basic auth headers). |
+| `{{ .vars.s \| lower }}`, `upper`, `trim` | Case normalization and whitespace trimming. |
 
 Values captured from responses are inserted as they are. Escape them when they
 go into a URL, so an id like `a/b?x` cannot change the path or the query:
@@ -71,13 +74,22 @@ How templates render:
 targets:
   - name: prod
     safe: true                          # skip mutating steps
+    allowed_hosts:                      # optional egress allowlist (hosts, *.domain, or IPs)
+      - api.example.com
+      - "*.s3.eu-west-1.amazonaws.com"
     vars: {base_url: {value: "https://api.example.com"}}
     tls:
       ca_file: /etc/ssl/internal-ca.pem # added to the system roots, read every cycle
+      min_version: "1.3"                # "1.2" (default) or "1.3"
       insecure_skip_verify: false
       cert_file: /etc/herakles/tls/tls.crt # client cert for mTLS, with key_file
       key_file: /etc/herakles/tls/tls.key
 ```
+
+When `allowed_hosts` is set on a target, every HTTP request, HTTP redirect,
+TCP dial, and DNS query for that target must match one of the listed hosts,
+`*.domain` wildcards, or IP literals. This is useful when journeys follow
+redirects or fetch server-returned presigned URLs.
 
 All TLS files are read again at the start of every cycle. A short-lived client
 certificate (cert-manager, step-ca) rotated on disk is used from the next cycle
@@ -106,6 +118,11 @@ labors:
         description: Upload a 5 MiB zip # shown in the log when the step starts
         mutating: true                  # skipped on safe targets
         optional: false                 # true: a failure does not stop the labor
+        timeout: 30s                    # optional per-step timeout override
+        retry:                          # optional retries (eventual consistency / polling)
+          attempts: 5                   # total attempts (1..100)
+          delay: 1s                     # wait between attempts (default 1s)
+          max_delay: 10s                # optional cap for exponential backoff
         http: {...}                     # exactly one module key
     finally:
       - name: cleanup
@@ -114,6 +131,11 @@ labors:
     finalizer: true
     steps: [...]
 ```
+
+When `retry` is configured on a step, failed attempts are retried up to
+`attempts` times with a wait of `delay` (doubling up to `max_delay` when set).
+Each attempt gets its own step timeout and trace span id. Retries stop
+immediately on shutdown.
 
 ### Sweeping leftovers with `foreach`
 
@@ -150,6 +172,7 @@ next cycle instead: capture every match of a JSONPath as a list with
 http:
   method: POST                          # default GET
   url: "{{ .vars.base_url }}/projects"
+  follow_redirects: true                # false: return 3xx responses directly
   headers: {Authorization: "Bearer {{ .vars.token }}"}
   body:                                 # at most one of:
     json: {name: "synthetic-{{ .cycle.id }}"}
@@ -166,7 +189,13 @@ http:
     code:    {status: true}
   assert:
     status: [200, 201]                  # default: any 2xx
+    headers:                            # exact string, or {equals, contains, matches, present, absent}
+      X-Content-Type-Options: nosniff
+      Strict-Transport-Security: {contains: "max-age="}
+      X-Powered-By: {absent: true}
     jsonpath: {$.user.id: 7, $.name: "synthetic-{{ .cycle.id }}"}
+    contains: "ok"                      # substring required in response body (up to 1 MiB)
+    matches: "^v[0-9]+\\.[0-9]+"        # RE2 regexp required to match response body (up to 1 MiB)
     sha256: "{{ .vars.upload.sha256 }}" # expected SHA-256 of the response body
     sha256_header: Content-Digest       # ...and/or the digest the server sends with it
     size: "{{ .vars.upload.size }}"     # length of the response body
@@ -180,11 +209,12 @@ http:
     on_status:
       404: {jsonpath: {$.message: "Patient not found"}}
   ```
-  Each code must be one the step accepts. `on_status` only holds `jsonpath` for now.
+  Each code must be one the step accepts. `on_status` supports `headers`, `jsonpath`, `contains`, and `matches`.
+- **Headers and text bodies** can be verified with `assert.headers` (exact match shorthand or `{equals, contains, matches, present, absent}`), `assert.contains`, and `assert.matches` (RE2 regular expressions, checked on up to 1 MiB of body). Combine `follow_redirects: false` with `assert.status: [301, 308]` and `assert.headers.Location` to test HTTPS upgrades or SSO redirects without following them.
 - **JSONPath** uses the full [JSONPath](https://goessner.net/articles/JsonPath/) syntax via [ojg](https://github.com/ohler55/ojg). A capture takes the first match, or every match as a list with `all: true`. Responses used by `jsonpath` are parsed up to 1 MiB.
 - **Downloads** are streamed: the body is hashed and counted as it arrives and never kept whole in memory. The hash is computed only when `sha256` or `sha256_header` is set. See [Verifying downloads](#verifying-downloads).
 - **Error messages** include at most the first 200 bytes of the response body, with every secret masked.
-- **Redirects** are followed, up to 10. On a redirect to another host, every header that carries a secret is dropped, not just `Authorization` and `Cookie` as Go does by default. A presigned storage URL gets the request; your API key does not.
+- **Redirects** are followed up to 10 hops by default (`follow_redirects: false` disables following). On a redirect to another host or an HTTPS-to-HTTP downgrade at any hop, `Authorization`, `Proxy-Authorization`, `Cookie`, `Referer`, and every header that carries a secret are stripped. Cross-host redirects to loopback or link-local (IMDS) addresses are blocked unless the origin was one.
 - **Sessions**: a cycle uses one HTTP client per target, with keep-alive and a cookie jar, like a real client. The connection is reused within the cycle and dropped at its end.
 
 ## Payloads
@@ -254,3 +284,38 @@ It reports the `dns`, `connect`, `tls` and `total` phases in
 `herakles_tls_cert_expiry_timestamp_seconds`, so expiry alerts also cover
 non-HTTP services. It sends no data: a TLS service that needs STARTTLS (SMTP
 on 587, PostgreSQL) is checked at the TCP level only.
+
+## The `dns` module
+
+Resolves DNS records (`A`, `AAAA`, `CNAME`, `TXT`, `MX`, `SRV`), checks the
+returned answers, and captures records for later steps.
+
+```yaml
+- name: resolve-api
+  dns:
+    name: "api.example.com"        # required
+    type: A                        # A (default), AAAA, CNAME, TXT, MX, SRV
+    server: "10.96.0.10:53"        # optional custom DNS server (host:port)
+    capture:
+      ips: {all: true}             # sorted list for foreach (or {first: true} for one string)
+    assert:
+      min_records: 1               # default 1; set 0 to allow NXDOMAIN / empty answers
+      equals: "10.0.0.1"           # optional exact record match
+      contains: "10.0."            # optional substring match (useful for TXT / SPF / DMARC)
+      matches: "^10\\.0\\."        # optional RE2 regexp match
+```
+
+Combine `dns` capture (`all: true`) with `foreach` and `tcp` to verify the TLS
+handshake and certificate on every backend IP behind a hostname:
+
+```yaml
+- name: check-each-backend-tls
+  foreach: ips
+  tcp:
+    addr: "{{ .item }}:443"
+    tls: true
+    server_name: api.example.com
+```
+
+It reports the `dns` and `total` phases in `herakles_step_phase_seconds` and
+respects the target's `allowed_hosts` allowlist.

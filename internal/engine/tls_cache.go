@@ -5,8 +5,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"os"
 	"sync"
+)
+
+const (
+	maxCAFileBytes   = 4 << 20
+	maxCertFileBytes = 1 << 20
 )
 
 type cachedPool struct {
@@ -38,8 +44,24 @@ func newTLSCache() *tlsCache {
 	}
 }
 
+func readTLSFile(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%s: exceeds %d byte limit", path, limit)
+	}
+	return b, nil
+}
+
 func (c *tlsCache) pool(caFile string) (*x509.CertPool, error) {
-	pemBytes, err := os.ReadFile(caFile)
+	pemBytes, err := readTLSFile(caFile, maxCAFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("tls ca_file: %w", err)
 	}
@@ -68,14 +90,15 @@ func (c *tlsCache) pool(caFile string) (*x509.CertPool, error) {
 }
 
 func (c *tlsCache) cert(certFile, keyFile string) (tls.Certificate, error) {
-	certPEM, err := os.ReadFile(certFile)
+	certPEM, err := readTLSFile(certFile, maxCertFileBytes)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("tls cert_file %s, key_file %s: %w", certFile, keyFile, err)
 	}
-	keyPEM, err := os.ReadFile(keyFile)
+	keyPEM, err := readTLSFile(keyFile, maxCertFileBytes)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("tls cert_file %s, key_file %s: %w", certFile, keyFile, err)
 	}
+	defer clear(keyPEM) // wipe raw private key PEM bytes once hashed and parsed
 	h := sha256.New()
 	h.Write(certPEM)
 	h.Write([]byte{0})

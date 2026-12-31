@@ -29,8 +29,9 @@ It applies the timeout through `ctx`, measures the duration, and turns the
 
 `Env` gives a module the target name, the variables (read-only), the cycle's
 HTTP client with keep-alive and cookies, its `TLSConfig` (the target's CA,
-client cert and `insecure_skip_verify`; clone it before changing it), the user
-agent and a W3C `traceparent`.
+minimum TLS version, client cert and `insecure_skip_verify`; clone it before
+changing it), the target's `AllowedHosts` (checked via `env.CheckHost(host)`),
+the user agent and a W3C `traceparent`.
 
 Optional interfaces:
 

@@ -2,9 +2,12 @@
 package vars
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -37,27 +40,10 @@ func (v *Vars) Set(name string, val Value) {
 	if !val.Secret {
 		return
 	}
-	// A list, as foreach reads it, is masked item by item.
-	items, ok := val.Raw.([]any)
-	if !ok {
-		items = []any{val.Raw}
-	}
-	for _, it := range items {
-		v.addSecret(name, fmt.Sprint(it))
-	}
-}
-
-func (v *Vars) addSecret(name, s string) {
-	if len(s) < minSecretLen {
-		slog.Warn("secret too short to be redacted from logs", "var", name)
+	before := len(v.secrets)
+	v.addValue(name, val.Raw)
+	if len(v.secrets) == before {
 		return
-	}
-	// Errors quote URLs and bodies, so mask the encoded forms too.
-	j, _ := json.Marshal(s)
-	for _, form := range []string{s, url.QueryEscape(s), url.PathEscape(s), string(j[1 : len(j)-1])} {
-		if !slices.Contains(v.secrets, form) {
-			v.secrets = append(v.secrets, form)
-		}
 	}
 	// Longest first, so a secret that contains another is masked whole.
 	slices.SortFunc(v.secrets, func(a, b string) int { return len(b) - len(a) })
@@ -66,6 +52,63 @@ func (v *Vars) addSecret(name, s string) {
 		pairs = append(pairs, sec, "***")
 	}
 	v.redact = strings.NewReplacer(pairs...)
+}
+
+// addValue walks nested slices and maps (such as captured JSON objects or
+// foreach lists) so every secret scalar is masked individually.
+func (v *Vars) addValue(name string, raw any) {
+	switch x := raw.(type) {
+	case nil:
+		return
+	case []any:
+		for _, it := range x {
+			v.addValue(name, it)
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(x)) {
+			v.addValue(name, x[k])
+		}
+	default:
+		v.addSecret(name, fmt.Sprint(x))
+	}
+}
+
+func (v *Vars) addSecret(name, s string) {
+	if len(s) < minSecretLen {
+		slog.Warn("secret too short to be redacted from logs", "var", name)
+		return
+	}
+	// Errors quote URLs, JSON bodies (escaped with or without HTML escaping)
+	// and base64-encoded headers, so mask each encoded form too.
+	jHTML, _ := json.Marshal(s)
+	forms := []string{
+		s,
+		url.QueryEscape(s),
+		url.PathEscape(s),
+		string(jHTML[1 : len(jHTML)-1]),
+		jsonUnescaped(s),
+		base64.StdEncoding.EncodeToString([]byte(s)),
+		base64.RawStdEncoding.EncodeToString([]byte(s)),
+		base64.URLEncoding.EncodeToString([]byte(s)),
+		base64.RawURLEncoding.EncodeToString([]byte(s)),
+	}
+	for _, form := range forms {
+		if len(form) >= minSecretLen && !slices.Contains(v.secrets, form) {
+			v.secrets = append(v.secrets, form)
+		}
+	}
+}
+
+func jsonUnescaped(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	out := strings.TrimSuffix(buf.String(), "\n")
+	if len(out) >= 2 {
+		return out[1 : len(out)-1]
+	}
+	return s
 }
 
 func (v *Vars) Get(name string) (Value, bool) {

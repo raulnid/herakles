@@ -53,6 +53,9 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	if err != nil {
 		return fail(&res, start, err)
 	}
+	if err := env.CheckHost(host); err != nil {
+		return fail(&res, start, err)
+	}
 
 	t := time.Now()
 	ips, err := net.DefaultResolver.LookupHost(ctx, host)
@@ -73,22 +76,29 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	if err != nil {
 		return fail(&res, start, err)
 	}
+	if conn == nil {
+		return fail(&res, start, errors.New("no addresses resolved"))
+	}
 	defer func() { _ = conn.Close() }()
 
 	if c.TLS {
-		tc := &tls.Config{}
+		tc := &tls.Config{MinVersion: tls.VersionTLS12}
 		if env.TLSConfig != nil {
 			tc = env.TLSConfig.Clone() // shared by the cycle: never modify it
+			if tc.MinVersion == 0 {
+				tc.MinVersion = tls.VersionTLS12
+			}
 		}
 		tc.ServerName = cmp.Or(c.ServerName, host)
 		t = time.Now()
-		conn := tls.Client(conn, tc)
-		err := conn.HandshakeContext(ctx)
+		tlsConn := tls.Client(conn, tc)
+		err := tlsConn.HandshakeContext(ctx)
 		res.Phases["tls"] = time.Since(t)
 		if err != nil {
 			return fail(&res, start, err)
 		}
-		st := conn.ConnectionState()
+		defer func() { _ = tlsConn.Close() }()
+		st := tlsConn.ConnectionState()
 		res.Cert = module.FirstToExpire(&st)
 	}
 	res.Phases["total"] = time.Since(start)

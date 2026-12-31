@@ -7,9 +7,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -39,12 +40,15 @@ func (e *Engine) cycle(ctx context.Context, t config.Target) bool {
 	v, err := vars.Resolve(e.cfg.Vars, t.Vars)
 	client, cerr := newClientWithCache(t.TLS, e.tls)
 	if err = errors.Join(err, cerr); err != nil {
+		if v != nil {
+			err = errors.New(v.Redact(err.Error()))
+		}
 		e.obs.CycleEnd(CycleReport{Target: t.Name, Err: err, Duration: time.Since(start)})
 		return false
 	}
 	r := &run{
 		e: e, target: t, vars: v,
-		cycle:       map[string]any{"id": fmt.Sprintf("%08x", rand.Uint32()), "start": start.Unix()}, //nolint:gosec // an id for resource names, not a secret
+		cycle:       map[string]any{"id": randomHex(4), "start": start.Unix()},
 		client:      client,
 		unavailable: map[string]bool{},
 	}
@@ -154,8 +158,20 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 		}
 	}
 
-	// Each item is a full attempt with its own timeout; the first failure
-	// ends the step. Phases and transfers are those of the last item.
+	// Each item is run under its own timeout (and retry policy, if set); the
+	// first failure ends the step. Phases and transfers are those of the last
+	// attempt.
+	attempts := 1
+	baseDelay := config.DefaultRetryDelay
+	var maxDelay time.Duration
+	if s.Retry != nil {
+		attempts = max(s.Retry.Attempts, 1)
+		if s.Retry.Delay != nil {
+			baseDelay = *s.Retry.Delay
+		}
+		maxDelay = s.Retry.MaxDelay
+	}
+
 	var t0 time.Time
 	for i, item := range items {
 		where := ""
@@ -170,40 +186,70 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 		if err != nil {
 			return end(Failed, r.vars.Redact(where+err.Error()))
 		}
-		cfg := m.NewConfig()
-		// Unknown fields were rejected by Validate at startup; skip the strict round-trip here.
-		if err := rendered.Decode(cfg); err != nil {
-			return end(Failed, r.vars.Redact(where+"config: "+err.Error()))
-		}
 
-		timeout := r.e.cfg.StepTimeout
-		if tr, ok := m.(module.BulkTransfer); ok && tr.IsTransfer(cfg) {
-			timeout = r.e.cfg.TransferTimeout
-		}
-		if i == 0 {
-			r.e.obs.StepStart(rep)
-			t0 = time.Now()
-		}
-		res, sctxErr := r.attempt(ctx, m, cfg, timeout)
-		rep.Duration, rep.Phases, rep.Transfers, rep.Cert = time.Since(t0), res.Phases, res.Transfers, res.Cert
-
-		switch {
-		case res.Err == nil:
-			for name, v := range res.Captured {
-				r.vars.Set(name, v)
-				delete(r.unavailable, name)
-				if !slices.Contains(rep.Captured, name) {
-					rep.Captured = append(rep.Captured, name)
-				}
+		curDelay := baseDelay
+		for attempt := 1; attempt <= attempts; attempt++ {
+			cfg := m.NewConfig()
+			// Unknown fields were rejected by Validate at startup; skip the strict round-trip here.
+			if err := rendered.Decode(cfg); err != nil {
+				return end(Failed, r.vars.Redact(where+"config: "+err.Error()))
 			}
-			continue
-		case ctx.Err() != nil:
-			// Interrupted by shutdown, not a real failure of the target.
-			return skip("shutting down")
-		case errors.Is(sctxErr, context.DeadlineExceeded):
-			return end(Failed, r.vars.Redact(fmt.Sprintf("%stimeout after %s: %v", where, timeout, res.Err)))
-		default:
-			return end(Failed, r.vars.Redact(where+res.Err.Error()))
+			timeout := r.e.cfg.StepTimeout
+			if tr, ok := m.(module.BulkTransfer); ok && tr.IsTransfer(cfg) {
+				timeout = r.e.cfg.TransferTimeout
+			}
+			if s.Timeout > 0 {
+				timeout = s.Timeout
+			}
+			if i == 0 && attempt == 1 {
+				r.e.obs.StepStart(rep)
+				t0 = time.Now()
+			}
+
+			res, sctxErr := r.attempt(ctx, m, cfg, timeout)
+			rep.Duration, rep.Phases, rep.Transfers, rep.Cert = time.Since(t0), res.Phases, res.Transfers, res.Cert
+
+			if res.Err == nil {
+				for name, v := range res.Captured {
+					r.vars.Set(name, v)
+					delete(r.unavailable, name)
+					if !slices.Contains(rep.Captured, name) {
+						rep.Captured = append(rep.Captured, name)
+					}
+				}
+				break
+			}
+			if ctx.Err() != nil {
+				// Interrupted by shutdown, not a real failure of the target.
+				return skip("shutting down")
+			}
+			if attempt < attempts {
+				if curDelay > 0 {
+					timer := time.NewTimer(curDelay)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return skip("shutting down")
+					case <-timer.C:
+					}
+				}
+				if maxDelay > 0 && curDelay > 0 {
+					if curDelay > maxDelay/2 {
+						curDelay = maxDelay
+					} else {
+						curDelay *= 2
+					}
+				}
+				continue
+			}
+			attemptInfo := ""
+			if attempts > 1 {
+				attemptInfo = fmt.Sprintf("after %d attempts: ", attempts)
+			}
+			if errors.Is(sctxErr, context.DeadlineExceeded) {
+				return end(Failed, r.vars.Redact(fmt.Sprintf("%s%stimeout after %s: %v", where, attemptInfo, timeout, res.Err)))
+			}
+			return end(Failed, r.vars.Redact(where+attemptInfo+res.Err.Error()))
 		}
 	}
 	slices.Sort(rep.Captured)
@@ -217,8 +263,9 @@ func (r *run) attempt(ctx context.Context, m module.Module, cfg any, timeout tim
 	defer cancel()
 	env := &module.Env{
 		Target: r.target.Name, Vars: r.vars, HTTPClient: r.client, UserAgent: r.e.cfg.UserAgent,
-		TLSConfig:   r.client.Transport.(*http.Transport).TLSClientConfig,
-		TraceParent: "00-" + r.traceID + "-" + randomHex(8) + "-01", // sampled: probe traffic is worth keeping
+		TLSConfig:    r.client.Transport.(*http.Transport).TLSClientConfig,
+		TraceParent:  "00-" + r.traceID + "-" + randomHex(8) + "-01", // sampled: probe traffic is worth keeping
+		AllowedHosts: r.target.AllowedHosts,
 	}
 	res := safeRun(sctx, m, cfg, env)
 	return res, sctx.Err()
@@ -262,7 +309,47 @@ func newClient(c config.TLS) (*http.Client, error) {
 
 func newClientWithCache(c config.TLS, cache *tlsCache) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: c.InsecureSkipVerify} //nolint:gosec // opt-in per target
+	tr.MaxResponseHeaderBytes = 1 << 20 // 1 MiB, down from Go's 10 MiB default
+	baseDial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		policy, ok := module.RedirectPolicyFrom(ctx)
+		if !ok {
+			return baseDial(ctx, network, addr)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if err := module.CheckRedirectAddr(ip, policy); err != nil {
+				return nil, err
+			}
+			return baseDial(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no addresses resolved for %s", host)
+		}
+		for _, ip := range ips {
+			if err := module.CheckRedirectAddr(ip, policy); err != nil {
+				return nil, err
+			}
+		}
+		var conn net.Conn
+		for _, ip := range ips {
+			if conn, err = baseDial(ctx, network, net.JoinHostPort(ip.String(), port)); err == nil {
+				return conn, nil
+			}
+		}
+		return nil, err
+	}
+	tr.TLSClientConfig = &tls.Config{
+		MinVersion:         tlsMinVersion(c.MinVersion),
+		InsecureSkipVerify: c.InsecureSkipVerify, //nolint:gosec // opt-in per target
+	}
 	if c.CAFile != "" {
 		pool, err := cache.pool(c.CAFile)
 		if err != nil {
@@ -279,4 +366,11 @@ func newClientWithCache(c config.TLS, cache *tlsCache) (*http.Client, error) {
 	}
 	jar, _ := cookiejar.New(nil) // never fails with nil options
 	return &http.Client{Transport: tr, Jar: jar}, nil
+}
+
+func tlsMinVersion(v string) uint16 {
+	if v == "1.3" {
+		return tls.VersionTLS13
+	}
+	return tls.VersionTLS12
 }

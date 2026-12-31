@@ -581,7 +581,7 @@ capture:
 func TestRedirectDowngradeDropsSecretHeaders(t *testing.T) {
 	v := vars.New()
 	v.Set("key", vars.Value{Raw: "secret-key-123", Secret: true})
-	c := withSafeRedirects(&module.Env{Vars: v, HTTPClient: &http.Client{}})
+	c := withSafeRedirects(&module.Env{Vars: v, HTTPClient: &http.Client{}}, true)
 
 	orig, _ := http.NewRequest(http.MethodGet, "https://api.example.com/start", nil)
 	next, _ := http.NewRequest(http.MethodGet, "http://api.example.com/plain", nil)
@@ -640,5 +640,270 @@ func TestRandomPayloadSendsContentLength(t *testing.T) {
 	up := res.Captured["upload"].Raw.(map[string]any)
 	if up["sha256"] != gotSum || up["size"] != int64(64<<10) {
 		t.Errorf("upload = %v, server sha256 = %s", up, gotSum)
+	}
+}
+
+func TestRedirectStripsStandardAuthAndRefererAndBlocksSSRF(t *testing.T) {
+	c := withSafeRedirects(&module.Env{Vars: vars.New(), HTTPClient: &http.Client{}}, true)
+
+	// Cross-host redirect drops Authorization, Proxy-Authorization, Cookie, Referer even without tracked secrets.
+	orig, _ := http.NewRequest(http.MethodGet, "https://api.example.com/start?token=raw", nil)
+	next, _ := http.NewRequest(http.MethodGet, "https://sub.api.example.com/next", nil)
+	for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie", "Referer"} {
+		next.Header.Set(h, "sensitive-value")
+	}
+	next.Header.Set("X-Public", "ok")
+	if err := c.CheckRedirect(next, []*http.Request{orig}); err != nil {
+		t.Fatalf("valid cross-host redirect failed: %v", err)
+	}
+	for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie", "Referer"} {
+		if got := next.Header.Get(h); got != "" {
+			t.Errorf("%s leaked across hosts: %q", h, got)
+		}
+	}
+	if next.Header.Get("X-Public") != "ok" {
+		t.Errorf("non-sensitive header dropped: %v", next.Header)
+	}
+
+	// Multi-hop http -> https -> http downgrade strips headers even on same host.
+	hop0, _ := http.NewRequest(http.MethodGet, "http://api.example.com/a", nil)
+	hop1, _ := http.NewRequest(http.MethodGet, "https://api.example.com/b", nil)
+	hop2, _ := http.NewRequest(http.MethodGet, "http://api.example.com/c", nil)
+	hop2.Header.Set("Authorization", "Bearer tok")
+	hop2.Header.Set("Cookie", "sid=1")
+	if err := c.CheckRedirect(hop2, []*http.Request{hop0, hop1}); err != nil {
+		t.Fatal(err)
+	}
+	if hop2.Header.Get("Authorization") != "" || hop2.Header.Get("Cookie") != "" {
+		t.Errorf("multi-hop downgrade kept credentials: %v", hop2.Header)
+	}
+
+	// Dangerous redirect targets from a public origin are blocked.
+	for _, bad := range []string{
+		"file:///etc/passwd",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+		"http://127.0.0.1:9090/metrics",
+		"http://localhost:9090/metrics",
+		"http://sub.localhost:9090/metrics",
+		"http://0.0.0.0:9090/metrics",
+		"http://[::1]:9090/metrics",
+	} {
+		target, _ := http.NewRequest(http.MethodGet, bad, nil)
+		if err := c.CheckRedirect(target, []*http.Request{orig}); err == nil {
+			t.Errorf("redirect to %s should have been blocked", bad)
+		}
+	}
+}
+
+func TestMultipartFieldNameAndFilenameInjectionRejected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	for name, body := range map[string]string{
+		"field name": `{"a\r\nX-Injected: yes": "v"}`,
+		"filename":   `{f: {value: "v", filename: "a.txt\r\nX-Injected: yes"}}`,
+		"nul":        `{f: {value: "v", filename: "a\u0000b.txt"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := run(t, nil, config(t, "method: POST\nurl: "+srv.URL+"\nbody: {multipart: "+body+"}")).Err
+			if err == nil || !strings.Contains(err.Error(), "line break or NUL") {
+				t.Errorf("err = %v, want rejection", err)
+			}
+		})
+	}
+}
+
+func TestJSONBodyReadIsBounded(t *testing.T) {
+	var served int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chunk := []byte(strings.Repeat("a", 64<<10))
+		for range 128 { // up to 8 MiB
+			n, err := w.Write(chunk)
+			served += int64(n)
+			if err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	res := run(t, nil, config(t, "url: "+srv.URL+"\ncapture: {a: {jsonpath: $.a}}"))
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "too large for jsonpath") {
+		t.Fatalf("err = %v, want size limit error", res.Err)
+	}
+}
+
+func TestBasicAuthDerivedSecretRedacted(t *testing.T) {
+	const pass = "super-secret-pass"
+	b64 := base64.StdEncoding.EncodeToString([]byte("alice:" + pass))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad auth: "+r.Header.Get("Authorization"), http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	v := vars.New()
+	v.Set("pass", vars.Value{Raw: pass, Secret: true})
+	env := &module.Env{Vars: v, HTTPClient: &http.Client{}}
+	res := Module{}.Run(context.Background(), config(t, "url: "+srv.URL+"\nheaders: {Authorization: \"Basic "+b64+"\"}"), env)
+	if res.Err == nil {
+		t.Fatal("expected 401 failure")
+	}
+	if strings.Contains(res.Err.Error(), b64) {
+		t.Errorf("Basic auth credential leaked: %v", res.Err)
+	}
+	if !strings.Contains(res.Err.Error(), "bad auth: Basic ***") {
+		t.Errorf("unexpected error: %v", res.Err)
+	}
+}
+
+func TestURLSchemeValidated(t *testing.T) {
+	if err := (Module{}).Validate(config(t, "url: file:///etc/passwd")); err == nil || !strings.Contains(err.Error(), "want http or https") {
+		t.Errorf("Validate accepted file:// URL: %v", err)
+	}
+	if res := run(t, nil, config(t, "url: gopher://example.com")); res.Err == nil || !strings.Contains(res.Err.Error(), "want http or https") {
+		t.Errorf("Run accepted gopher:// URL: %v", res.Err)
+	}
+}
+
+func TestAllowedHostsBlocksRequestAndRedirect(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "other")
+	}))
+	defer other.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redir" {
+			http.Redirect(w, r, "http://evil.example.com/x", http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer origin.Close()
+
+	env := &module.Env{Vars: vars.New(), HTTPClient: &http.Client{}, AllowedHosts: []string{"127.0.0.1"}}
+	if res := (Module{}).Run(context.Background(), config(t, "url: "+origin.URL+"/ok"), env); res.Err != nil {
+		t.Fatalf("allowed host failed: %v", res.Err)
+	}
+	if res := (Module{}).Run(context.Background(), config(t, "url: "+origin.URL+"/redir"), env); res.Err == nil || !strings.Contains(res.Err.Error(), "allowed_hosts") {
+		t.Errorf("disallowed redirect err = %v, want allowed_hosts error", res.Err)
+	}
+	restricted := &module.Env{Vars: vars.New(), HTTPClient: &http.Client{}, AllowedHosts: []string{"api.example.com"}}
+	if res := (Module{}).Run(context.Background(), config(t, "url: "+origin.URL+"/ok"), restricted); res.Err == nil || !strings.Contains(res.Err.Error(), "allowed_hosts") {
+		t.Errorf("disallowed host err = %v, want allowed_hosts error", res.Err)
+	}
+}
+
+func TestFollowRedirectsFalse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/old" {
+			http.Redirect(w, r, "/new", http.StatusMovedPermanently)
+			return
+		}
+		_, _ = io.WriteString(w, "final")
+	}))
+	defer srv.Close()
+
+	res := run(t, nil, config(t, `
+url: `+srv.URL+`/old
+follow_redirects: false
+capture:
+  loc: {header: Location}
+assert:
+  status: [301]
+  headers:
+    Location: /new
+`))
+	if res.Err != nil {
+		t.Fatalf("follow_redirects: false failed: %v", res.Err)
+	}
+	if res.Captured["loc"].Raw != "/new" {
+		t.Errorf("captured Location = %v, want /new", res.Captured["loc"].Raw)
+	}
+}
+
+func TestHeaderAndBodyTextAssertions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		w.Header().Add("Cache-Control", "no-store")
+		w.Header().Add("Cache-Control", "private")
+		if r.URL.Path == "/leak" {
+			w.Header().Set("X-Powered-By", "php")
+		}
+		if r.URL.Path == "/unauth" {
+			w.Header().Set("WWW-Authenticate", "Bearer realm=api")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, "token expired: code=4012")
+			return
+		}
+		_, _ = io.WriteString(w, "<html><body>status: READY version=2.4.1</body></html>")
+	}))
+	defer srv.Close()
+
+	okCfg := `
+url: ` + srv.URL + `/ok
+assert:
+  headers:
+    X-Content-Type-Options: nosniff
+    Strict-Transport-Security: {contains: "max-age=", matches: "includeSubDomains"}
+    Cache-Control: {equals: private}
+    Date: {present: true}
+    X-Powered-By: {absent: true}
+  contains: "status: READY"
+  matches: "version=[0-9]+\\.[0-9]+\\.[0-9]+"
+`
+	if res := run(t, nil, config(t, okCfg)); res.Err != nil {
+		t.Fatalf("valid header/body assertions failed: %v", res.Err)
+	}
+
+	onStatusCfg := `
+url: ` + srv.URL + `/unauth
+assert:
+  status: [200, 401]
+  on_status:
+    401:
+      headers: {WWW-Authenticate: {contains: "Bearer"}}
+      contains: "token expired"
+      matches: "code=[0-9]{4}"
+`
+	if res := run(t, nil, config(t, onStatusCfg)); res.Err != nil {
+		t.Fatalf("on_status header/body assertions failed: %v", res.Err)
+	}
+
+	failCases := map[string]struct{ path, assert, want string }{
+		"absent header present": {"/leak", `headers: {X-Powered-By: {absent: true}}`, `want absent`},
+		"missing header":        {"/ok", `headers: {X-Missing: {present: true}}`, `not in response`},
+		"equals mismatch":       {"/ok", `headers: {X-Content-Type-Options: sniff}`, `want "sniff"`},
+		"contains mismatch":     {"/ok", `headers: {Strict-Transport-Security: {contains: "preload"}}`, `does not contain`},
+		"matches mismatch":      {"/ok", `headers: {Strict-Transport-Security: {matches: "^foo"}}`, `does not match`},
+		"body contains miss":    {"/ok", `contains: "NOT_HERE"`, `body does not contain`},
+		"body matches miss":     {"/ok", `matches: "version=9\\."`, `body does not match`},
+	}
+	for name, tc := range failCases {
+		t.Run(name, func(t *testing.T) {
+			res := run(t, nil, config(t, "url: "+srv.URL+tc.path+"\nassert:\n  "+tc.assert))
+			if res.Err == nil || !strings.Contains(res.Err.Error(), tc.want) {
+				t.Errorf("err = %v, want %q", res.Err, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateHeaderAndBodyAssertions(t *testing.T) {
+	err := Module{}.Validate(config(t, `
+url: https://example.com
+assert:
+  matches: "[invalid"
+  headers:
+    Empty: {}
+    Conflict: {absent: true, contains: x}
+    BadRe: {matches: "(unclosed"}
+  on_status:
+    200:
+      matches: "[bad"
+`))
+	for _, want := range []string{`assert matches "[invalid"`, `header "Empty"`, `absent cannot be combined`, `header "BadRe"`, `on_status 200 matches "[bad"`} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Validate err %v missing %q", err, want)
+		}
 	}
 }
