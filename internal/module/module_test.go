@@ -69,3 +69,15 @@ func TestCheckHost(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckHostRejectsOtherSpellings(t *testing.T) {
+	env := &Env{AllowedHosts: []string{"api.example.com", "*.cdn.example.com", "192.0.2.1"}}
+	for _, bad := range []string{
+		"", ".", "example.com", "xapi.example.com", "api.example.com.evil.test", "api.example.com\x00.evil.test", "cdn.example.com", ".cdn.example.com",
+		"192.0.2.10", "3221225985", "0xc0000201", "0300.0.2.1", "192.0.2.1%eth0", "64:ff9b::192.0.2.1", "api\u3002example.com",
+	} {
+		if err := env.CheckHost(bad); err == nil {
+			t.Errorf("CheckHost(%q) succeeded, want rejection", bad)
+		}
+	}
+}

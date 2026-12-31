@@ -22,7 +22,7 @@ func (e *UndefinedError) Error() string { return fmt.Sprintf("undefined variable
 // variable's type: an int can fill an int field or stay a number in a JSON
 // body. Anything else renders to a string.
 func Render(n *yaml.Node, data map[string]any) (*yaml.Node, error) {
-	out := clone(n)
+	out := Clone(n)
 	vars, _ := data["vars"].(map[string]any)
 	err := eachTemplate(out, func(s *yaml.Node) error {
 		t, err := parseTemplate(s.Value)
@@ -59,15 +59,15 @@ func isScalarNonString(v any) bool {
 	}
 }
 
-// clone deep-copies n, inlining aliases so they render too.
-func clone(n *yaml.Node) *yaml.Node {
+// Clone deep-copies n and inlines its aliases, so the copy renders and encodes on its own.
+func Clone(n *yaml.Node) *yaml.Node {
 	if n.Kind == yaml.AliasNode {
-		return clone(n.Alias)
+		return Clone(n.Alias)
 	}
 	c := *n
 	c.Content = make([]*yaml.Node, len(n.Content))
 	for i, ch := range n.Content {
-		c.Content[i] = clone(ch)
+		c.Content[i] = Clone(ch)
 	}
 	return &c
 }

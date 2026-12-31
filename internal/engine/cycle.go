@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/netip"
+	"regexp"
 	"slices"
 	"time"
 
@@ -20,9 +21,14 @@ import (
 	"github.com/raulnid/herakles/internal/vars"
 )
 
+// maxItems bounds foreach: the list usually comes from a response, and 1 MiB of
+// JSON holds half a million items, each worth a request.
+const maxItems = 1000
+
 // run is the state of one cycle of one target. Nothing survives the cycle.
 type run struct {
 	e      *Engine
+	stop   <-chan struct{} // closed on shutdown, which cleanup steps do not see in their context
 	target config.Target
 	vars   *vars.Vars
 	cycle  map[string]any
@@ -41,13 +47,13 @@ func (e *Engine) cycle(ctx context.Context, t config.Target) bool {
 	client, cerr := newClientWithCache(t.TLS, e.tls)
 	if err = errors.Join(err, cerr); err != nil {
 		if v != nil {
-			err = errors.New(v.Redact(err.Error()))
+			err = errors.New(v.RedactError(err.Error()))
 		}
 		e.obs.CycleEnd(CycleReport{Target: t.Name, Err: err, Duration: time.Since(start)})
 		return false
 	}
 	r := &run{
-		e: e, target: t, vars: v,
+		e: e, stop: ctx.Done(), target: t, vars: v,
 		cycle:       map[string]any{"id": randomHex(4), "start": start.Unix()},
 		client:      client,
 		unavailable: map[string]bool{},
@@ -174,6 +180,9 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 
 	var t0 time.Time
 	for i, item := range items {
+		if i == maxItems {
+			return end(Failed, fmt.Sprintf("foreach: %q has %d items, stopped after the first %d", s.Foreach, len(items), maxItems))
+		}
 		where := ""
 		if s.Foreach != "" {
 			data["item"] = item
@@ -184,7 +193,7 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 			return skip(fmt.Sprintf("needs %q, which was not set", undef.Name))
 		}
 		if err != nil {
-			return end(Failed, r.vars.Redact(where+err.Error()))
+			return end(Failed, r.vars.RedactError(where+err.Error()))
 		}
 
 		curDelay := baseDelay
@@ -192,7 +201,7 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 			cfg := m.NewConfig()
 			// Unknown fields were rejected by Validate at startup; skip the strict round-trip here.
 			if err := rendered.Decode(cfg); err != nil {
-				return end(Failed, r.vars.Redact(where+"config: "+err.Error()))
+				return end(Failed, r.vars.RedactError(where+"config: "+r.maskYAMLCuts(err.Error())))
 			}
 			timeout := r.e.cfg.StepTimeout
 			if tr, ok := m.(module.BulkTransfer); ok && tr.IsTransfer(cfg) {
@@ -223,16 +232,7 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 				// Interrupted by shutdown, not a real failure of the target.
 				return skip("shutting down")
 			}
-			if attempt < attempts {
-				if curDelay > 0 {
-					timer := time.NewTimer(curDelay)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
-						return skip("shutting down")
-					case <-timer.C:
-					}
-				}
+			if attempt < attempts && r.wait(curDelay) {
 				if maxDelay > 0 && curDelay > 0 {
 					if curDelay > maxDelay/2 {
 						curDelay = maxDelay
@@ -242,18 +242,36 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 				}
 				continue
 			}
+			if ctx.Err() != nil {
+				return skip("shutting down")
+			}
 			attemptInfo := ""
-			if attempts > 1 {
-				attemptInfo = fmt.Sprintf("after %d attempts: ", attempts)
+			if attempt > 1 {
+				attemptInfo = fmt.Sprintf("after %d attempts: ", attempt)
 			}
 			if errors.Is(sctxErr, context.DeadlineExceeded) {
-				return end(Failed, r.vars.Redact(fmt.Sprintf("%s%stimeout after %s: %v", where, attemptInfo, timeout, res.Err)))
+				return end(Failed, r.vars.RedactError(fmt.Sprintf("%s%stimeout after %s: %v", where, attemptInfo, timeout, res.Err)))
 			}
-			return end(Failed, r.vars.Redact(where+attemptInfo+res.Err.Error()))
+			return end(Failed, r.vars.RedactError(where+attemptInfo+res.Err.Error()))
 		}
 	}
 	slices.Sort(rep.Captured)
 	return end(OK, "")
+}
+
+// wait pauses between two attempts and reports false if herakles is shutting down.
+func (r *run) wait(d time.Duration) bool {
+	select {
+	case <-r.stop:
+		return false
+	case <-time.After(d):
+	}
+	select { // with no delay both can be ready
+	case <-r.stop:
+		return false
+	default:
+		return true
+	}
 }
 
 // attempt runs the module once under the step timeout and returns the
@@ -269,6 +287,16 @@ func (r *run) attempt(ctx context.Context, m module.Module, cfg any, timeout tim
 	}
 	res := safeRun(sctx, m, cfg, env)
 	return res, sctx.Err()
+}
+
+// yamlCut matches a value that yaml quoted in an error after cutting it to 7 bytes.
+var yamlCut = regexp.MustCompile("(?s)`.{1,7}\\.\\.\\.`")
+
+// maskYAMLCuts masks the beginning of a secret that such a quote ends with.
+func (r *run) maskYAMLCuts(s string) string {
+	return yamlCut.ReplaceAllStringFunc(s, func(q string) string {
+		return "`" + r.vars.RedactCut(q[1:len(q)-4]) + "...`"
+	})
 }
 
 func (r *run) markUnavailable(m module.Module, s *config.Step) {
@@ -313,6 +341,11 @@ func newClientWithCache(c config.TLS, cache *tlsCache) (*http.Client, error) {
 	baseDial := tr.DialContext
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		policy, ok := module.RedirectPolicyFrom(ctx)
+		if ok && policy.URL != nil && tr.Proxy != nil {
+			// The operator chose the proxy, often on loopback; the policy is about the redirect's own host.
+			p, err := tr.Proxy(&http.Request{URL: policy.URL})
+			ok = p == nil || err != nil
+		}
 		if !ok {
 			return baseDial(ctx, network, addr)
 		}

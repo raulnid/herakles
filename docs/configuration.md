@@ -87,8 +87,8 @@ targets:
 ```
 
 When `allowed_hosts` is set on a target, every HTTP request, HTTP redirect,
-TCP dial, and DNS query for that target must match one of the listed hosts,
-`*.domain` wildcards, or IP literals. This is useful when journeys follow
+TCP dial, DNS query, and custom DNS `server` for that target must match one of
+the listed hosts, `*.domain` wildcards, or IP literals. This is useful when journeys follow
 redirects or fetch server-returned presigned URLs.
 
 All TLS files are read again at the start of every cycle. A short-lived client
@@ -135,7 +135,7 @@ labors:
 When `retry` is configured on a step, failed attempts are retried up to
 `attempts` times with a wait of `delay` (doubling up to `max_delay` when set).
 Each attempt gets its own step timeout and trace span id. Retries stop
-immediately on shutdown.
+immediately on shutdown, also those of cleanup steps, which run once then.
 
 ### Sweeping leftovers with `foreach`
 
@@ -162,6 +162,7 @@ next cycle instead: capture every match of a JSONPath as a list with
 ```
 
 - The step reports one result: ok when every item passes, including when the list is empty. The first failing item stops it, and the error names it (`item 3 of 7: ...`).
+- A step runs at most 1000 items. If the list has more, it runs the first 1000 and then fails, so a server cannot make the probe send any number of requests.
 - Each item gets its own `step_timeout`. Phases and transfer rates are those of the last item.
 - `validate` checks that the list variable exists and that `.item` is only read inside `foreach`.
 - Pick a name pattern that only the probe uses. herakles runs one replica, so nothing it did not create matches `synthetic-*` unless you share the prefix.
@@ -211,10 +212,11 @@ http:
   ```
   Each code must be one the step accepts. `on_status` supports `headers`, `jsonpath`, `contains`, and `matches`.
 - **Headers and text bodies** can be verified with `assert.headers` (exact match shorthand or `{equals, contains, matches, present, absent}`), `assert.contains`, and `assert.matches` (RE2 regular expressions, checked on up to 1 MiB of body). Combine `follow_redirects: false` with `assert.status: [301, 308]` and `assert.headers.Location` to test HTTPS upgrades or SSO redirects without following them.
-- **JSONPath** uses the full [JSONPath](https://goessner.net/articles/JsonPath/) syntax via [ojg](https://github.com/ohler55/ojg). A capture takes the first match, or every match as a list with `all: true`. Responses used by `jsonpath` are parsed up to 1 MiB.
+- **An empty assertion value is an error**, not a check that is off: `contains`, `matches`, `sha256`, and `sha256_header` (and `equals`, `contains`, and `matches` of a `dns` step) fail the step when a template in them renders to nothing. Leave the key out to skip a check. An empty `equals` on a header is allowed and requires an empty value.
+- **JSONPath** uses the full [JSONPath](https://goessner.net/articles/JsonPath/) syntax via [ojg](https://github.com/ohler55/ojg). A capture takes the first match, or every match as a list with `all: true`. Responses used by `jsonpath` are parsed up to 1 MiB and 100 levels of nesting.
 - **Downloads** are streamed: the body is hashed and counted as it arrives and never kept whole in memory. The hash is computed only when `sha256` or `sha256_header` is set. See [Verifying downloads](#verifying-downloads).
-- **Error messages** include at most the first 200 bytes of the response body, with every secret masked.
-- **Redirects** are followed up to 10 hops by default (`follow_redirects: false` disables following). On a redirect to another host or an HTTPS-to-HTTP downgrade at any hop, `Authorization`, `Proxy-Authorization`, `Cookie`, `Referer`, and every header that carries a secret are stripped. Cross-host redirects to loopback or link-local (IMDS) addresses are blocked unless the origin was one.
+- **Error messages** include at most the first 200 bytes of the response body, with every secret masked, including those the step itself captures with `secret: true`. If such a step gets malformed JSON, the body is left out. A reason is cut after 2 kB.
+- **Redirects** are followed up to 10 hops by default (`follow_redirects: false` disables following). From a redirect to another host or an HTTPS-to-HTTP downgrade on, `Authorization`, `Proxy-Authorization`, `Cookie`, `Referer`, and every header that carries a secret are stripped, also if the chain comes back to the first host. Cross-host redirects to loopback or link-local (IMDS) addresses are blocked unless the origin was one.
 - **Sessions**: a cycle uses one HTTP client per target, with keep-alive and a cookie jar, like a real client. The connection is reused within the cycle and dropped at its end.
 
 ## Payloads
@@ -318,4 +320,5 @@ handshake and certificate on every backend IP behind a hostname:
 ```
 
 It reports the `dns` and `total` phases in `herakles_step_phase_seconds` and
-respects the target's `allowed_hosts` allowlist.
+respects the target's `allowed_hosts` allowlist: both `name` and the host of
+`server` must be in it.

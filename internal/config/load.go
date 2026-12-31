@@ -16,6 +16,9 @@ import (
 // maxConfigBytes caps config file size so a misconfigured path cannot OOM the process.
 const maxConfigBytes = 10 << 20
 
+// maxAliasedNodes caps what YAML aliases add: steps are copied with their aliases expanded.
+const maxAliasedNodes = 100_000
+
 // VarName is the form of variable names, so they work as {{ .vars.name }}.
 var VarName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -44,6 +47,9 @@ func Parse(b []byte) (*Config, error) {
 		Listen:          DefaultListen,
 		UserAgent:       DefaultUserAgent,
 	}
+	if err := checkNodes(b); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
 	dec := yaml.NewDecoder(bytes.NewReader(b))
 	dec.KnownFields(true)
 	if err := dec.Decode(c); err != nil {
@@ -53,6 +59,53 @@ func Parse(b []byte) (*Config, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// checkNodes covers what the decoder does not see in steps, which decode
+// themselves: duplicate keys, where the last one would win, and aliases, whose
+// expansion can be endless. It also rejects a second document, which the
+// decoder would leave unread.
+func checkNodes(b []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	for i := 0; ; i++ {
+		var doc yaml.Node
+		if err := dec.Decode(&doc); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if i > 0 && doc.Content[0].ShortTag() != "!!null" {
+			return fmt.Errorf("line %d: only one YAML document is allowed", doc.Content[0].Line)
+		}
+		aliased := 0
+		if err := checkNode(&doc, false, &aliased); err != nil {
+			return err
+		}
+	}
+}
+
+func checkNode(n *yaml.Node, inAlias bool, aliased *int) error {
+	if n.Kind == yaml.AliasNode {
+		return checkNode(n.Alias, true, aliased)
+	}
+	if inAlias {
+		if *aliased++; *aliased > maxAliasedNodes {
+			return fmt.Errorf("line %d: aliases expand to more than %d values", n.Line, maxAliasedNodes)
+		}
+	}
+	keys := map[string]int{}
+	for i, c := range n.Content {
+		if n.Kind == yaml.MappingNode && i%2 == 0 && c.Kind == yaml.ScalarNode {
+			if line, dup := keys[c.Value]; dup {
+				return fmt.Errorf("line %d: mapping key %q already defined at line %d", c.Line, c.Value, line)
+			}
+			keys[c.Value] = c.Line
+		}
+		if err := checkNode(c, inAlias, aliased); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // OnlyTarget drops every target except name.

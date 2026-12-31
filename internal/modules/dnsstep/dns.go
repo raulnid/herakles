@@ -48,10 +48,10 @@ type Capture struct {
 }
 
 type Assert struct {
-	MinRecords *int   `yaml:"min_records"` // default 1
-	Equals     string `yaml:"equals"`      // at least one record equals this value
-	Contains   string `yaml:"contains"`    // at least one record contains this substring
-	Matches    string `yaml:"matches"`     // at least one record matches this RE2 regexp
+	MinRecords *int            `yaml:"min_records"` // default 1
+	Equals     module.NonEmpty `yaml:"equals"`      // at least one record equals this value
+	Contains   module.NonEmpty `yaml:"contains"`    // at least one record contains this substring
+	Matches    module.NonEmpty `yaml:"matches"`     // at least one record matches this RE2 regexp
 }
 
 type Module struct{}
@@ -92,8 +92,8 @@ func (Module) Validate(cfg any) error {
 	if c.Assert.MinRecords != nil && *c.Assert.MinRecords < 0 {
 		errs = append(errs, errors.New("assert min_records must be >= 0"))
 	}
-	if c.Assert.Matches != "" && !module.Templated(c.Assert.Matches) {
-		if _, err := compileRegex(c.Assert.Matches); err != nil {
+	if c.Assert.Matches != "" && !module.Templated(string(c.Assert.Matches)) {
+		if _, err := compileRegex(string(c.Assert.Matches)); err != nil {
 			errs = append(errs, fmt.Errorf("assert matches %q: %w", c.Assert.Matches, err))
 		}
 	}
@@ -117,7 +117,11 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 
 	resolver := net.DefaultResolver
 	if c.Server != "" {
-		if _, _, err := net.SplitHostPort(c.Server); err != nil {
+		host, _, err := net.SplitHostPort(c.Server)
+		if err == nil {
+			err = env.CheckHost(host)
+		}
+		if err != nil {
 			return fail(&res, start, fmt.Errorf("server: %w", err))
 		}
 		server := c.Server
@@ -143,6 +147,16 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 		}
 	}
 
+	// Errors list the records, and a secret capture may be one of them.
+	var secret []any
+	for _, cp := range c.Capture {
+		if cp.Secret {
+			secret = append(secret, toAny(records)...)
+			break
+		}
+	}
+	mask := env.Vars.With(secret...)
+
 	minRecs := 1
 	if c.Assert.MinRecords != nil {
 		minRecs = *c.Assert.MinRecords
@@ -150,19 +164,19 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	if len(records) < minRecs {
 		return fail(&res, start, fmt.Errorf("dns %s %s returned %d records, want at least %d", qtype, c.Name, len(records), minRecs))
 	}
-	if c.Assert.Equals != "" && !slices.Contains(records, c.Assert.Equals) {
-		return fail(&res, start, fmt.Errorf("dns %s %s returned %v, none equals %q", qtype, c.Name, records, c.Assert.Equals))
+	if c.Assert.Equals != "" && !slices.Contains(records, string(c.Assert.Equals)) {
+		return fail(&res, start, errors.New(mask.RedactError(fmt.Sprintf("dns %s %s returned %v, none equals %q", qtype, c.Name, records, c.Assert.Equals))))
 	}
-	if c.Assert.Contains != "" && !slices.ContainsFunc(records, func(r string) bool { return strings.Contains(r, c.Assert.Contains) }) {
-		return fail(&res, start, fmt.Errorf("dns %s %s returned %v, none contains %q", qtype, c.Name, records, c.Assert.Contains))
+	if c.Assert.Contains != "" && !slices.ContainsFunc(records, func(r string) bool { return strings.Contains(r, string(c.Assert.Contains)) }) {
+		return fail(&res, start, errors.New(mask.RedactError(fmt.Sprintf("dns %s %s returned %v, none contains %q", qtype, c.Name, records, c.Assert.Contains))))
 	}
 	if c.Assert.Matches != "" {
-		re, err := compileRegex(c.Assert.Matches)
+		re, err := compileRegex(string(c.Assert.Matches))
 		if err != nil {
 			return fail(&res, start, fmt.Errorf("assert matches %q: %w", c.Assert.Matches, err))
 		}
 		if !slices.ContainsFunc(records, re.MatchString) {
-			return fail(&res, start, fmt.Errorf("dns %s %s returned %v, none matches %q", qtype, c.Name, records, c.Assert.Matches))
+			return fail(&res, start, errors.New(mask.RedactError(fmt.Sprintf("dns %s %s returned %v, none matches %q", qtype, c.Name, records, c.Assert.Matches))))
 		}
 	}
 
@@ -170,11 +184,7 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	for _, name := range slices.Sorted(maps.Keys(c.Capture)) {
 		cp := c.Capture[name]
 		if cp.All {
-			list := make([]any, len(records))
-			for i, r := range records {
-				list[i] = r
-			}
-			captured[name] = vars.Value{Raw: list, Secret: cp.Secret}
+			captured[name] = vars.Value{Raw: toAny(records), Secret: cp.Secret}
 			continue
 		}
 		if len(records) == 0 {
@@ -185,6 +195,14 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	res.Captured = captured
 	res.Phases["total"] = time.Since(start)
 	return res
+}
+
+func toAny(records []string) []any {
+	list := make([]any, len(records))
+	for i, r := range records {
+		list[i] = r
+	}
+	return list
 }
 
 func lookup(ctx context.Context, r *net.Resolver, qtype, name string) ([]string, error) {

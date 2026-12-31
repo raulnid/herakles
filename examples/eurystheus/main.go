@@ -180,12 +180,12 @@ func (s *server) logout(w http.ResponseWriter, _ *http.Request, token string) {
 }
 
 func (s *server) list(w http.ResponseWriter, _ *http.Request, _ string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	out := []project{}
+	s.mu.Lock()
 	for _, p := range s.projects {
 		out = append(out, *p)
 	}
+	s.mu.Unlock() // before writing to a client that may read slowly
 	reply(w, http.StatusOK, out)
 }
 
@@ -199,7 +199,6 @@ func (s *server) create(w http.ResponseWriter, r *http.Request, _ string) {
 		return
 	}
 	p := &project{ID: newID()}
-	h := sha256.New()
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -214,17 +213,20 @@ func (s *server) create(w http.ResponseWriter, r *http.Request, _ string) {
 			b, _ := io.ReadAll(io.LimitReader(part, 256))
 			p.Name = string(b)
 		case "file":
+			h := sha256.New() // the last file wins, so does its hash
 			if p.data, err = io.ReadAll(io.TeeReader(part, h)); err != nil {
 				fail(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			p.SHA256 = hex.EncodeToString(h.Sum(nil))
 		}
 	}
 	if p.data == nil {
 		fail(w, http.StatusBadRequest, "multipart field file is required")
 		return
 	}
-	p.Size, p.SHA256 = len(p.data), hex.EncodeToString(h.Sum(nil))
+	p.Size = len(p.data)
+	out := *p // once stored, p belongs to the lock
 	s.mu.Lock()
 	if len(s.projects) >= maxProjects || s.totalBytes+int64(len(p.data)) > maxTotalBytes {
 		s.mu.Unlock()
@@ -234,20 +236,23 @@ func (s *server) create(w http.ResponseWriter, r *http.Request, _ string) {
 	s.projects[p.ID] = p
 	s.totalBytes += int64(len(p.data))
 	s.mu.Unlock()
-	reply(w, http.StatusCreated, p)
+	reply(w, http.StatusCreated, out)
 }
 
 // find returns a copy of the project, or replies 404. rename is the only
 // writer and works under the lock.
 func (s *server) find(w http.ResponseWriter, r *http.Request) (project, bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	p, ok := s.projects[r.PathValue("id")]
+	var out project
+	if ok {
+		out = *p
+	}
+	s.mu.Unlock()
 	if !ok {
 		fail(w, http.StatusNotFound, "project not found")
-		return project{}, false
 	}
-	return *p, true
+	return out, ok
 }
 
 func (s *server) get(w http.ResponseWriter, r *http.Request, _ string) {

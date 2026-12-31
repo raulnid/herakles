@@ -130,7 +130,7 @@
           "description": "Record type. Default A.",
           "anyOf": [{ "enum": ["A", "AAAA", "CNAME", "TXT", "MX", "SRV", "a", "aaaa", "cname", "txt", "mx", "srv"] }, { "$ref": "#/$defs/template" }]
         },
-        "server": { "type": "string", "description": "Optional custom DNS server as host:port." },
+        "server": { "type": "string", "description": "Optional custom DNS server as host:port. Its host must be in the target's allowed_hosts, if set." },
         "capture": {
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/ident" },
@@ -150,9 +150,9 @@
           "additionalProperties": false,
           "properties": {
             "min_records": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "$ref": "#/$defs/template" }] },
-            "equals": { "type": "string", "description": "At least one record must equal this string." },
-            "contains": { "type": "string", "description": "At least one record must contain this substring." },
-            "matches": { "type": "string", "description": "At least one record must match this RE2 regexp." }
+            "equals": { "type": "string", "minLength": 1, "description": "At least one record must equal this string." },
+            "contains": { "type": "string", "minLength": 1, "description": "At least one record must contain this substring." },
+            "matches": { "type": "string", "minLength": 1, "description": "At least one record must match this RE2 regexp." }
           }
         }
       }
@@ -261,8 +261,8 @@
           "minProperties": 1,
           "properties": {
             "equals": { "type": "string" },
-            "contains": { "type": "string" },
-            "matches": { "type": "string" },
+            "contains": { "type": "string", "minLength": 1 },
+            "matches": { "type": "string", "minLength": 1 },
             "present": { "const": true },
             "absent": { "const": true }
           }
@@ -284,14 +284,15 @@
           "additionalProperties": { "$ref": "#/$defs/headerAssert" }
         },
         "jsonpath": { "type": "object", "description": "JSONPath -> expected value.", "additionalProperties": true },
-        "contains": { "type": "string", "description": "Substring required in the response body (up to 1 MiB)." },
-        "matches": { "type": "string", "description": "RE2 regular expression required to match the response body (up to 1 MiB)." },
+        "contains": { "type": "string", "minLength": 1, "description": "Substring required in the response body (up to 1 MiB)." },
+        "matches": { "type": "string", "minLength": 1, "description": "RE2 regular expression required to match the response body (up to 1 MiB)." },
         "sha256": {
           "description": "Expected SHA-256 (hex) of the response body, e.g. {{ .vars.upload.sha256 }} or a captured value.",
           "anyOf": [{ "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }, { "$ref": "#/$defs/template" }]
         },
         "sha256_header": {
           "type": "string",
+          "minLength": 1,
           "description": "Response header holding the body's SHA-256: hex, base64, or sha-256 in Content-Digest/Repr-Digest/Digest.",
           "examples": ["Content-Digest", "Repr-Digest", "Digest", "x-amz-checksum-sha256", "X-Checksum-Sha256"]
         },
@@ -306,8 +307,8 @@
             "properties": {
               "headers": { "type": "object", "additionalProperties": { "$ref": "#/$defs/headerAssert" } },
               "jsonpath": { "type": "object", "description": "JSONPath -> expected value.", "additionalProperties": true },
-              "contains": { "type": "string" },
-              "matches": { "type": "string" }
+              "contains": { "type": "string", "minLength": 1 },
+              "matches": { "type": "string", "minLength": 1 }
             }
           }
         }

@@ -45,7 +45,7 @@ func New(cfg *config.Config, obs Observer) *Engine {
 }
 
 // Once runs one cycle of every target in parallel and reports whether all
-// required steps passed.
+// required steps passed. An interrupted run did not check everything: it is false.
 func (e *Engine) Once(ctx context.Context) bool {
 	var ok atomic.Bool
 	ok.Store(true)
@@ -54,7 +54,7 @@ func (e *Engine) Once(ctx context.Context) bool {
 			ok.Store(false)
 		}
 	})
-	return ok.Load()
+	return ok.Load() && ctx.Err() == nil
 }
 
 // Run starts one loop per target and blocks until ctx is cancelled and every

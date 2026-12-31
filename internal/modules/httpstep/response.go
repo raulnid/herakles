@@ -16,12 +16,15 @@ import (
 
 	"github.com/ohler55/ojg/jp"
 	"github.com/raulnid/herakles/internal/modules/payload"
+	"github.com/raulnid/herakles/internal/vars"
 )
 
 const (
 	excerptLen = 200
 	// shortcut: JSON captures and asserts parse at most 1 MiB, raise it if an API returns bigger documents.
 	maxJSON = 1 << 20
+	// maxDepth bounds JSON nesting: a path such as $..a..b takes time quadratic in it, which no timeout interrupts.
+	maxDepth = 100
 	// maxDrain bounds response draining when the step neither parses JSON nor measures/hashes the body,
 	// so a misbehaving server cannot stream unbounded bytes while still allowing keep-alive reuse.
 	maxDrain = 1 << 20
@@ -40,6 +43,9 @@ type respBody struct {
 	sha256 string
 	size   int64
 	head   []byte
+	mask   func() *vars.Vars // hides secrets in errors about the body
+	// withheld is set by mask: the body may hold a secret that could not be located.
+	withheld bool
 }
 
 // readBody hashes only when asked: sha256 of a large download costs CPU for nothing.
@@ -97,7 +103,28 @@ func (rb *respBody) json() (any, error) {
 	if dec.More() {
 		return nil, errors.New("response is not JSON: data after the first value")
 	}
+	if deeperThan(maxDepth, doc) {
+		return nil, fmt.Errorf("response nests JSON deeper than %d levels", maxDepth)
+	}
 	return doc, nil
+}
+
+func deeperThan(levels int, v any) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for _, c := range v {
+			if levels == 0 || deeperThan(levels-1, c) {
+				return true
+			}
+		}
+	case []any:
+		for _, c := range v {
+			if levels == 0 || deeperThan(levels-1, c) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (rb *respBody) text() (string, error) {
@@ -109,16 +136,27 @@ func (rb *respBody) text() (string, error) {
 
 // excerpt is the first bytes of the body for error messages, on one line.
 func (rb *respBody) excerpt() string {
-	b := rb.head[:min(len(rb.head), excerptLen)]
-	if len(b) == 0 {
+	b := string(rb.head[:min(len(rb.head), excerptLen)])
+	if b == "" {
 		return ""
+	}
+	// Masked before anything else changes the text: the core cannot recognize a
+	// secret that was cut or lost its line breaks.
+	mask := rb.mask()
+	switch {
+	case rb.withheld:
+		return "; body withheld: malformed JSON that may hold a secret capture"
+	case rb.size > excerptLen:
+		b = mask.RedactCut(b)
+	default:
+		b = mask.Redact(b)
 	}
 	s := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
-	}, string(b))
+	}, b)
 	return "; body: " + strings.TrimSpace(strings.ToValidUTF8(s, "?"))
 }
 
@@ -191,15 +229,73 @@ func first(doc any, path string) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("jsonpath %s: %w", path, err)
 	}
-	got := x.Get(doc)
+	got := get(x, path, doc)
 	if len(got) == 0 {
 		return nil, errors.New("jsonpath " + path + " matched nothing")
 	}
 	return got[0], nil
 }
 
+// get evaluates a path. A filter like [?(@.n > 10)] skips a json.Number, so it
+// runs on a copy with Go numbers, and what it finds gets its exact text back.
+func get(x jp.Expr, path string, doc any) []any {
+	if !strings.Contains(path, "?") {
+		return x.Get(doc)
+	}
+	texts := map[any]any{}
+	got := x.Get(mapScalars(doc, func(v any) any {
+		num := goNumber(v)
+		if num != v {
+			texts[num] = v
+		}
+		return num
+	}))
+	return mapScalars(got, func(v any) any {
+		if n, ok := texts[v]; ok {
+			return n
+		}
+		return v
+	}).([]any)
+}
+
+// goNumber turns a json.Number into an int64 or a float64. An integer over 64
+// bits stays as it is: a float could turn an id into another one.
+func goNumber(v any) any {
+	n, ok := v.(json.Number)
+	if !ok {
+		return v
+	}
+	if i, err := n.Int64(); err == nil {
+		return i
+	}
+	if f, err := n.Float64(); err == nil && strings.ContainsAny(string(n), ".eE") {
+		return f
+	}
+	return v
+}
+
+func mapScalars(v any, f func(any) any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, c := range v {
+			out[k] = mapScalars(c, f)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, c := range v {
+			out[i] = mapScalars(c, f)
+		}
+		return out
+	}
+	return f(v)
+}
+
 // jsonEqual compares through JSON so 5, int64(5) and 5.0 are equal.
-func jsonEqual(a, b any) bool { return jsonString(a) == jsonString(b) }
+func jsonEqual(a, b any) bool {
+	return jsonString(mapScalars(a, goNumber)) == jsonString(mapScalars(b, goNumber))
+}
 
 func jsonString(v any) string {
 	b, err := json.Marshal(v)

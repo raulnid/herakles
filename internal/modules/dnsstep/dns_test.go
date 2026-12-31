@@ -236,7 +236,7 @@ func TestDNSAllowedHosts(t *testing.T) {
 	if res.Err == nil || !strings.Contains(res.Err.Error(), "allowed_hosts") {
 		t.Errorf("err = %v, want allowed_hosts error", res.Err)
 	}
-	res = Module{}.Run(context.Background(), &Config{Name: "api.example.test", Server: srv}, &module.Env{AllowedHosts: []string{"*.example.test"}})
+	res = Module{}.Run(context.Background(), &Config{Name: "api.example.test", Server: srv}, &module.Env{AllowedHosts: []string{"*.example.test", "127.0.0.1"}})
 	if res.Err != nil {
 		t.Errorf("allowed wildcard failed: %v", res.Err)
 	}

@@ -106,6 +106,8 @@ func TestSchemaRejects(t *testing.T) {
 		"retry no attempts":  strings.Replace(base, "STEP", "{name: s, retry: {delay: 1s}, http: {}}", 1),
 		"dns no name":        strings.Replace(base, "STEP", "{name: s, dns: {type: A}}", 1),
 		"dns bad type":       strings.Replace(base, "STEP", "{name: s, dns: {name: a.example, type: PTR}}", 1),
+		"empty contains":     strings.Replace(base, "STEP", "{name: s, http: {assert: {contains: \"\"}}}", 1),
+		"dns empty equals":   strings.Replace(base, "STEP", "{name: s, dns: {name: a.example, assert: {equals: \"\"}}}", 1),
 		"dns cap both":       strings.Replace(base, "STEP", "{name: s, dns: {name: a.example, capture: {x: {first: true, all: true}}}}", 1),
 	}
 	for name, src := range cases {

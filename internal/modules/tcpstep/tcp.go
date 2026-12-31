@@ -90,6 +90,7 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 			}
 		}
 		tc.ServerName = cmp.Or(c.ServerName, host)
+		tc.NextProtos = nil // the HTTP transport adds h2 and http/1.1 to the shared config on its first request
 		t = time.Now()
 		tlsConn := tls.Client(conn, tc)
 		err := tlsConn.HandshakeContext(ctx)

@@ -14,7 +14,7 @@ herakles version
 
 | Flag | |
 |---|---|
-| `-once` | Run one cycle of every target and exit: 0 if every required step passed, 1 otherwise. Does not start the metrics server. |
+| `-once` | Run one cycle of every target and exit: 0 if every required step passed, 1 otherwise or if it was interrupted. Does not start the metrics server. |
 | `-report FILE` | With `-once`: write a JUnit XML report, one test case per step. See [In CI pipelines](#in-ci-pipelines). |
 | `-target NAME` | Probe only this target. Handy for testing locally without touching production. |
 | `-log-level` | `debug`, `info` (default), `warn` (only failures) or `error`. |
@@ -66,8 +66,8 @@ position, step) stays aligned in `kubectl logs`. The message comes after a
 
 Tokens, secret variables and request bodies are never logged. Variable values
 never reach the logger, only their names. Error messages pass through a
-redactor that masks every secret, also in its URL-encoded and JSON-escaped
-forms.
+redactor that masks every secret, also in its encoded forms (see
+[Security](security.md)).
 
 ## Tracing
 

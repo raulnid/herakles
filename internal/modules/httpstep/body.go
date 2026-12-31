@@ -43,8 +43,28 @@ func (p *Part) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind == yaml.ScalarNode {
 		return n.Decode(&p.Value)
 	}
+	// A type that decodes itself loses the strict mode of the decoder.
+	var part struct {
+		Payload yaml.Node `yaml:"payload"`
+	}
+	_ = n.Decode(&part) // the decode below reports the error
+	if err := errors.Join(
+		knownFields(n, "value", "filename", "content_type", "payload"),
+		knownFields(&part.Payload, "kind", "size", "as"),
+	); err != nil {
+		return err
+	}
 	type plain Part
 	return n.Decode((*plain)(p))
+}
+
+func knownFields(n *yaml.Node, names ...string) error {
+	for i := 0; n.Kind == yaml.MappingNode && i < len(n.Content); i += 2 {
+		if k := n.Content[i]; k.Value != "<<" && !slices.Contains(names, k.Value) {
+			return fmt.Errorf("line %d: field %s not found in multipart part", k.Line, k.Value)
+		}
+	}
+	return nil
 }
 
 func (b *Body) validate() error {

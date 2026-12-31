@@ -28,7 +28,7 @@ func sanitize(s string) string {
 	clean := true
 	for i := 0; i < len(s); {
 		r, w := utf8.DecodeRuneInString(s[i:])
-		if isUnsafeLogRune(r) {
+		if isUnsafeLogRune(r) || (r == utf8.RuneError && w == 1) {
 			clean = false
 			break
 		}
@@ -61,6 +61,7 @@ func sanitize(s string) string {
 			b.WriteString("; ")
 		case isUnsafeLogRune(r):
 			b.WriteByte(' ')
+		// An invalid byte is written as U+FFFD: raw, 0x9b starts an escape sequence in an 8-bit terminal.
 		default:
 			b.WriteRune(r)
 		}
