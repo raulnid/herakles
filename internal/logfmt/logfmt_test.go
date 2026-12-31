@@ -139,6 +139,21 @@ func TestOneLinePerEvent(t *testing.T) {
 	}
 }
 
+func TestControlCharsAndBidiSanitized(t *testing.T) {
+	var buf bytes.Buffer
+	l := slog.New(NewHandler(&buf, slog.LevelInfo))
+	l.Info("ansi \x1b[31mred\x1b[0m sep\u2028line\u2029para bidi\u202espoof nul\x00end")
+	out := buf.String()
+	for _, bad := range []string{"\x1b", "\u2028", "\u2029", "\u202e", "\x00"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("unsafe rune %q survived in log line: %q", bad, out)
+		}
+	}
+	if n := strings.Count(out, "\n"); n != 1 {
+		t.Errorf("expected one line, got %d: %q", n, out)
+	}
+}
+
 func TestFailureLogsTraceID(t *testing.T) {
 	var buf bytes.Buffer
 	newObserver(&buf).StepEnd(engine.StepReport{Target: "dev", Labor: "l", Step: "s", N: 1, Total: 1, Status: engine.Failed, Reason: "status 500", TraceID: "0af7651916cd43dd8448eb211c80319c"})

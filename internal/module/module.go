@@ -18,11 +18,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/raulnid/herakles/internal/tmpl"
 	"github.com/raulnid/herakles/internal/vars"
 	"go.yaml.in/yaml/v3"
 )
@@ -58,10 +62,59 @@ type Env struct {
 	// cycle: Clone it before changing anything.
 	TLSConfig *tls.Config
 	UserAgent string
+	// AllowedHosts, when non-empty, restricts the hosts this target may reach.
+	AllowedHosts []string
+}
+
+// CheckHost verifies that host (without port) is permitted by AllowedHosts.
+// When AllowedHosts is empty, every host is allowed.
+func (e *Env) CheckHost(host string) error {
+	if e == nil || len(e.AllowedHosts) == 0 {
+		return nil
+	}
+	h := normHost(host)
+	hAddr, hIsIP := netip.ParseAddr(h)
+	if hIsIP == nil {
+		hAddr = hAddr.Unmap()
+	}
+	for _, pat := range e.AllowedHosts {
+		p := normHost(pat)
+		if strings.HasPrefix(p, "*.") {
+			suffix := p[1:] // ".example.com"
+			if hIsIP != nil && strings.HasSuffix(h, suffix) && len(h) > len(suffix) {
+				return nil
+			}
+			continue
+		}
+		if pAddr, err := netip.ParseAddr(p); err == nil {
+			if hIsIP == nil && hAddr == pAddr.Unmap() {
+				return nil
+			}
+			continue
+		}
+		if h == p {
+			return nil
+		}
+	}
+	return fmt.Errorf("host %q is not in target allowed_hosts", host)
+}
+
+// normHost lowercases ASCII only: strings.ToLower turns U+0130 into "i", but
+// the HTTP client dials the punycode name, which is another domain.
+func normHost(host string) string {
+	h := strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, strings.Trim(strings.TrimSpace(host), "[]"))
+	return strings.TrimSuffix(h, ".")
 }
 
 type Result struct {
-	Err      error
+	Err error
+	// Captured values. With Err set, those of a mutating step reach the cleanup
+	// steps only: fill in what is needed to undo what the step did.
 	Captured map[string]vars.Value
 	// Phases of the last network request, e.g. dns, connect, tls, wait, transfer, total.
 	Phases    map[string]time.Duration
@@ -138,7 +191,7 @@ func Names() []string {
 // Decode decodes a step config node into cfg, rejecting unknown fields.
 func Decode(n *yaml.Node, cfg any) error {
 	// yaml.Node.Decode has no strict mode, so round-trip through the encoder.
-	b, err := yaml.Marshal(n)
+	b, err := yaml.Marshal(tmpl.Clone(n)) // an alias may point into another step
 	if err != nil {
 		return err
 	}
@@ -146,6 +199,20 @@ func Decode(n *yaml.Node, cfg any) error {
 	dec.KnownFields(true)
 	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return err
+	}
+	return nil
+}
+
+// NonEmpty is the value of an assertion. It may be left out but not be empty:
+// a template that renders to nothing would silently turn the check off.
+type NonEmpty string
+
+func (s *NonEmpty) UnmarshalYAML(n *yaml.Node) error {
+	if err := n.Decode((*string)(s)); err != nil {
+		return err
+	}
+	if *s == "" {
+		return fmt.Errorf("line %d: the value of an assertion must not be empty", n.Line)
 	}
 	return nil
 }
@@ -174,4 +241,89 @@ func DecodeStatic(n *yaml.Node, cfg any) error {
 		return nil
 	}
 	return &yaml.TypeError{Errors: real}
+}
+
+type redirectOriginKey struct{}
+
+// RedirectPolicy records whether a cross-host HTTP redirect may reach
+// loopback or link-local (e.g. cloud IMDS) addresses, based on the origin.
+type RedirectPolicy struct {
+	URL            *url.URL // where the redirect goes, to tell its host from a proxy in front of it
+	AllowLoopback  bool
+	AllowLinkLocal bool
+}
+
+// WithRedirectPolicy attaches a cross-host redirect IP policy to ctx so the
+// transport's DialContext enforces it on resolved IPs (preventing DNS rebinding).
+func WithRedirectPolicy(ctx context.Context, p RedirectPolicy) context.Context {
+	return context.WithValue(ctx, redirectOriginKey{}, p)
+}
+
+// RedirectPolicyFrom returns the redirect IP policy attached to ctx, if any.
+func RedirectPolicyFrom(ctx context.Context) (RedirectPolicy, bool) {
+	p, ok := ctx.Value(redirectOriginKey{}).(RedirectPolicy)
+	return p, ok
+}
+
+// Prefixes of IPv6 addresses that carry an IPv4 one: NAT64 and the deprecated
+// IPv4-compatible form in the last 32 bits, 6to4 after its 16-bit prefix.
+var (
+	nat64      = netip.MustParsePrefix("64:ff9b::/96")
+	v4Compat   = netip.MustParsePrefix("::/96")
+	sixToFour  = netip.MustParsePrefix("2002::/16")
+	metadataV6 = []netip.Addr{ // IPv6 endpoints of the metadata services, outside the link-local range
+		netip.MustParseAddr("fd00:ec2::254"), // AWS
+		netip.MustParseAddr("fd20:ce::254"),  // Google Cloud
+	}
+)
+
+// embeddedV4 returns the IPv4 address a network may deliver addr to, or addr.
+func embeddedV4(addr netip.Addr) netip.Addr {
+	b := addr.As16()
+	switch {
+	case nat64.Contains(addr), v4Compat.Contains(addr):
+		return netip.AddrFrom4([4]byte(b[12:]))
+	case sixToFour.Contains(addr):
+		return netip.AddrFrom4([4]byte(b[2:6]))
+	}
+	return addr
+}
+
+// CheckRedirectAddr rejects loopback, unspecified, or link-local and cloud
+// metadata addresses (such as 169.254.169.254), also in their IPv6 forms,
+// unless permitted by p.
+func CheckRedirectAddr(addr netip.Addr, p RedirectPolicy) error {
+	addr = addr.Unmap().WithZone("")
+	for _, a := range []netip.Addr{addr, embeddedV4(addr)} {
+		if (a.IsLoopback() || a.IsUnspecified()) && !p.AllowLoopback {
+			return fmt.Errorf("redirect to loopback address %s blocked", addr)
+		}
+		if (a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || slices.Contains(metadataV6, a)) && !p.AllowLinkLocal {
+			return fmt.Errorf("redirect to link-local address %s blocked", addr)
+		}
+	}
+	return nil
+}
+
+// IsLoopbackHost reports whether host (without port) is localhost, *.localhost,
+// or a loopback/unspecified IP literal.
+func IsLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		return addr.IsLoopback() || addr.IsUnspecified()
+	}
+	return false
+}
+
+// IsLinkLocalHost reports whether host (without port) is a link-local IP literal.
+func IsLinkLocalHost(host string) bool {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
+		addr = addr.Unmap()
+		return addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()
+	}
+	return false
 }

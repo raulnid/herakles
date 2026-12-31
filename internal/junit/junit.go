@@ -16,7 +16,7 @@ import (
 // Report is an engine.Observer that collects every result. Write renders it.
 type Report struct {
 	mu     sync.Mutex
-	suites map[string]*suite // by "target/labor"
+	suites map[[2]string]*suite // by target and labor
 }
 
 var _ engine.Observer = (*Report)(nil)
@@ -48,12 +48,12 @@ type message struct {
 
 func (r *Report) get(target, labor string) *suite {
 	if r.suites == nil {
-		r.suites = map[string]*suite{}
+		r.suites = map[[2]string]*suite{}
 	}
-	key := target + "/" + labor
+	key := [2]string{target, labor}
 	s, ok := r.suites[key]
 	if !ok {
-		s = &suite{Name: key, target: target, order: len(r.suites)}
+		s = &suite{Name: target + "/" + labor, target: target, order: len(r.suites)}
 		r.suites[key] = s
 	}
 	return s
@@ -100,7 +100,10 @@ func (r *Report) StepEnd(s engine.StepReport) {
 // LaborEnd records the steps of a skipped labor, which never reported any,
 // and the labor's duration.
 func (r *Report) LaborEnd(l engine.LaborReport) {
-	if l.Status == engine.Skipped && l.Reason != "shutting down" {
+	r.mu.Lock()
+	neverRan := l.Status == engine.Skipped && len(r.get(l.Target, l.Labor).Cases) == 0
+	r.mu.Unlock()
+	if neverRan { // a shutdown also skips labors halfway, whose steps did report
 		for _, step := range l.Steps {
 			r.add(l.Target, l.Labor, testcase{Name: step, Time: seconds(0), Skipped: &message{Message: l.Reason}})
 		}

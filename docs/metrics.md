@@ -23,7 +23,7 @@ All metrics are prefixed `herakles_` and labeled `target`, plus `labor`,
 | `labor_runs_total` | counter | target, labor, result | Labor runs by `result`: `ok`, `failed` or `skipped`. The SLO metric. |
 | `step_runs_total` | counter | target, labor, step, result | Step attempts by `result`. For diagnosis: which step burns the budget. |
 | `build_info` | gauge | version, goversion | Always 1. Shows which herakles version runs where: `herakles_build_info{version!="0.2.0"}`. |
-| `cycle_success` | gauge | target | 1 if every required step of the last cycle passed. It is 0 when variables cannot be resolved, for example an unreadable secret file. |
+| `cycle_success` | gauge | target | 1 if every required step of the last cycle passed. It is 0 when variables cannot be resolved, for example an unreadable secret file. A cycle interrupted by a shutdown keeps the last value. |
 
 A skipped labor does not update its gauges. Its last success timestamp ages,
 which is exactly what a staleness alert should catch. It does count as

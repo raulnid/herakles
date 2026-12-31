@@ -50,6 +50,8 @@ type CycleReport struct {
 	Duration time.Duration
 	// ClientCert is the target's mTLS client certificate as loaded this cycle, or nil.
 	ClientCert *x509.Certificate
+	// Interrupted by a shutdown before every step ran: neither passed nor failed.
+	Interrupted bool
 }
 
 // Observer receives engine events. Implementations must be safe for

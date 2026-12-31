@@ -81,7 +81,7 @@ To deploy it to a local kind or k3d cluster, see
 |---|---|
 | **target** | An environment to probe (dev, prod...), with its own variables. Targets run in parallel and never wait for each other: a slow or failing target does not delay the others. Every metric carries a `target` label. |
 | **labor** | A scenario: an ordered list of steps. Labors run in order. When a required step fails, the labor stops and records which step failed. The remaining labors of the cycle are skipped. |
-| **step** | One action, done by a module (`http` or `tcp`). It declares what it does, reads variables set earlier and sets new ones. `optional: true` records a failure without stopping the labor. |
+| **step** | One action, done by a module (`http`, `tcp`, or `dns`). It declares what it does, reads variables set earlier and sets new ones. `optional: true` records a failure without stopping the labor. Supports per-step `timeout` and `retry`. |
 | **finally** | Cleanup steps of a labor that always run, like a `defer`. Example: delete what the labor created, even if a step in between failed. A finally step whose variables were never set is skipped, because there is nothing to clean up. |
 | **finalizer** | A labor marked `finalizer: true`. It runs at the end of every cycle, even after a failure. Use it for logout. |
 | **cycle** | One run of every labor of a target, every `interval`. Each cycle starts with empty variables: no token or id from a previous cycle is ever reused. File and env variables are read again every cycle, so a rotated secret is picked up on its own. |
@@ -91,7 +91,7 @@ To deploy it to a local kind or k3d cluster, see
 
 | Guide | What it covers |
 |---|---|
-| [Configuration](docs/configuration.md) | Settings, variables and secrets, targets and TLS, labors and steps, `foreach`, the `http` and `tcp` modules, payloads, verifying downloads. |
+| [Configuration](docs/configuration.md) | Settings, variables and secrets, targets, TLS and egress allowlists, labors, steps, retries and `foreach`, the `http`, `tcp`, and `dns` modules, payloads, verifying downloads. |
 | [Metrics](docs/metrics.md) | Every series, alerts, certificate expiry, SLOs and burn rate, the Grafana dashboard, watching the probe. |
 | [Operations](docs/operations.md) | Command line, CI pipelines and JUnit, logs, tracing, running in Kubernetes. |
 | [Security](docs/security.md) | What herakles protects and how, verifying release signatures and provenance. |
@@ -108,7 +108,7 @@ internal/vars         per-cycle variables, file/env sources, secret redaction
 internal/tmpl         template rendering on the YAML tree, variable references
 internal/engine       per-target loops, cycles, labors, finally, finalizers, validate
 internal/module       the module contract and registry
-internal/modules/     http (httpstep), tcp (tcpstep) and payload
+internal/modules/     http (httpstep), tcp (tcpstep), dns (dnsstep) and payload
 internal/metrics      Prometheus observer
 internal/logfmt       log observer and fixed-width handler
 internal/junit        JUnit report observer for -once
@@ -132,7 +132,7 @@ schema/               JSON Schema of the config
 - **Burn-rate alerts on few samples.** A probe runs one request per step per cycle. With `interval: 30s` a 5m window holds about 10 runs, so the short windows react to single failures and the long windows decide.
 - **No STARTTLS.** The `tcp` module does TLS from the first byte. Services that upgrade a plain connection (SMTP on 587, PostgreSQL) are checked at the TCP level only.
 - **Certificate expiry is what the step saw.** It covers the chain the server sends, not certificates on other endpoints, nodes behind a load balancer or a CDN the step did not reach.
-- **Redaction works on text.** A secret shorter than 4 bytes is not masked (a warning is logged). A secret transformed by the server in other ways, such as base64 or partially, cannot be recognized.
+- **Redaction works on text.** A secret shorter than 4 bytes is not masked (a warning is logged). Raw, URL-encoded, JSON-escaped, base64-encoded, and derived Basic-Auth forms are masked; secrets transformed in other ways, such as partially or via custom encodings, cannot be recognized.
 
 ## Development
 

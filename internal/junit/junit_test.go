@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,5 +85,25 @@ func TestReport(t *testing.T) {
 	}
 	if c := doc.Suites[4].Cases[0]; c.Name != "variables" || c.Failure == nil {
 		t.Errorf("cycle error: %+v", c)
+	}
+}
+
+func TestReportWithCharactersXMLForbids(t *testing.T) {
+	r := &Report{}
+	r.StepEnd(engine.StepReport{Target: "dev", Labor: "l", Step: "s", Status: engine.Failed, Reason: "body: \x00\x1b[31m \xff\ufffe ]]> <script> end"})
+	var buf bytes.Buffer
+	if err := r.Write(&buf); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Failure struct {
+			Message string `xml:"message,attr"`
+		} `xml:"testsuite>testcase>failure"`
+	}
+	if err := xml.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("a response broke the report: %v\n%s", err, buf.String())
+	}
+	if !strings.Contains(doc.Failure.Message, "]]> <script> end") {
+		t.Errorf("message = %q", doc.Failure.Message)
 	}
 }

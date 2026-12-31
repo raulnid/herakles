@@ -17,6 +17,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	cfgfile "github.com/raulnid/herakles/internal/config"
 	"github.com/raulnid/herakles/internal/module"
 	"github.com/raulnid/herakles/internal/modules/payload"
 	"github.com/raulnid/herakles/internal/vars"
@@ -43,8 +44,9 @@ func (p *Part) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind == yaml.ScalarNode {
 		return n.Decode(&p.Value)
 	}
-	type plain Part
-	return n.Decode((*plain)(p))
+	return cfgfile.DecodeFields(n, "multipart", map[string]any{
+		"value": &p.Value, "filename": &p.Filename, "content_type": &p.ContentType, "payload": &p.Payload,
+	})
 }
 
 func (b *Body) validate() error {
@@ -69,6 +71,11 @@ func (b *Body) validate() error {
 	for _, sp := range b.payloads() {
 		if !module.Templated(sp.Kind) && !payload.Known(sp.Kind) {
 			errs = append(errs, fmt.Errorf("body: unknown payload kind %q", sp.Kind))
+		}
+		if sp.Size != payload.Templated {
+			if err := sp.Size.Check(); err != nil {
+				errs = append(errs, fmt.Errorf("body: %w", err))
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -175,7 +182,7 @@ func (b *Body) build() (*reqBody, error) {
 	switch {
 	case b == nil:
 	case b.JSON != nil:
-		data, err := json.Marshal(b.JSON)
+		data, err := json.Marshal(canonical(b.JSON))
 		if err != nil {
 			return nil, fmt.Errorf("body json: %w", err)
 		}
@@ -201,19 +208,26 @@ func (b *Body) writeParts(mw *multipart.Writer, streams map[*payload.Spec]*paylo
 		if p.Payload != nil {
 			filename, ctype = cmp.Or(filename, p.Payload.Filename()), cmp.Or(ctype, p.Payload.ContentType())
 		}
-		if strings.ContainsAny(ctype, "\r\n") {
-			return fmt.Errorf("multipart %q: content type contains a line break", name)
+		if strings.ContainsAny(name, "\r\n\x00") {
+			return errors.New("multipart field name contains a line break or NUL")
 		}
-		var w io.Writer
-		var err error
+		if strings.ContainsAny(filename, "\r\n\x00") {
+			return fmt.Errorf("multipart %q: filename contains a line break or NUL", name)
+		}
+		if strings.ContainsAny(ctype, "\r\n\x00") {
+			return fmt.Errorf("multipart %q: content type contains a line break or NUL", name)
+		}
+		disposition := multipart.FileContentDisposition(name, filename)
 		if filename == "" {
-			w, err = mw.CreateFormField(name)
+			disposition = strings.TrimSuffix(disposition, `; filename=""`)
 		} else {
-			h := textproto.MIMEHeader{}
-			h.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, name, filename))
-			h.Set("Content-Type", cmp.Or(ctype, "application/octet-stream"))
-			w, err = mw.CreatePart(h)
+			ctype = cmp.Or(ctype, "application/octet-stream")
 		}
+		h := textproto.MIMEHeader{"Content-Disposition": {disposition}}
+		if ctype != "" {
+			h.Set("Content-Type", ctype)
+		}
+		w, err := mw.CreatePart(h)
 		if err != nil {
 			return err
 		}

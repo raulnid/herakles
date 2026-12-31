@@ -169,3 +169,65 @@ func TestDigests(t *testing.T) {
 		t.Errorf("url = %s", got.URL)
 	}
 }
+
+func TestRenderNonScalarSoleValueStaysString(t *testing.T) {
+	n := node(t, `{nilval: "{{ .vars.n }}", obj: "{{ .vars.m }}"}`)
+	out, err := Render(n, data(map[string]any{"n": nil, "m": map[string]any{"a": 1}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := out.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["nilval"].(string); !ok {
+		t.Errorf("nil soleValue should remain string, got %#v", got["nilval"])
+	}
+	if _, ok := got["obj"].(string); !ok {
+		t.Errorf("map soleValue should remain string, got %#v", got["obj"])
+	}
+}
+
+func TestEncodingHMACAndStringHelpers(t *testing.T) {
+	n := node(t, `{
+		b64: "{{ printf \"%s:%s\" .vars.user .vars.pass | base64 }}",
+		b64u: "{{ .vars.bin | base64url }}",
+		sig: "{{ .vars.msg | hmac_sha256 .vars.key }}",
+		sig2: "{{ hmac_sha256 .vars.key .vars.msg }}",
+		lo: "{{ .vars.txt | trim | lower }}",
+		hi: "{{ .vars.txt | trim | upper }}"
+	}`)
+	out, err := Render(n, data(map[string]any{
+		"user": "alice",
+		"pass": "s3cr3t",
+		"bin":  "a+b/c=",
+		"key":  "key",
+		"msg":  "The quick brown fox jumps over the lazy dog",
+		"txt":  "  HeRaKlEs \n",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := out.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	// Standard RFC test vector for HMAC-SHA256("key", "The quick brown fox...").
+	const wantHMAC = "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+	want := map[string]string{
+		"b64":  "YWxpY2U6czNjcjN0",
+		"b64u": "YStiL2M9",
+		"sig":  wantHMAC,
+		"sig2": wantHMAC,
+		"lo":   "herakles",
+		"hi":   "HERAKLES",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %#v\nwant %#v", got, want)
+	}
+	// Verify Refs still tracks both variables inside hmac_sha256.
+	refs, err := Refs(`{{ .vars.msg | hmac_sha256 .vars.key }}`)
+	if err != nil || !reflect.DeepEqual(refs, []string{"msg", "key"}) {
+		t.Errorf("Refs(hmac_sha256) = %v, %v", refs, err)
+	}
+}

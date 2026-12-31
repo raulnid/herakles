@@ -5,11 +5,13 @@ package engine
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/raulnid/herakles/internal/config"
+	"github.com/raulnid/herakles/internal/module"
 	"github.com/raulnid/herakles/internal/tmpl"
 )
 
@@ -17,9 +19,10 @@ type Engine struct {
 	cfg *config.Config
 	obs Observer
 	// Derived once from the immutable config instead of on every cycle.
-	needs map[*config.Step][]string
-	names map[*config.Labor][]string
-	tls   *tlsCache
+	needs   map[*config.Step][]string
+	outputs map[*config.Step][]string
+	names   map[*config.Labor][]string
+	tls     *tlsCache
 }
 
 func New(cfg *config.Config, obs Observer) *Engine {
@@ -28,7 +31,7 @@ func New(cfg *config.Config, obs Observer) *Engine {
 	}
 	e := &Engine{
 		cfg: cfg, obs: obs,
-		needs: map[*config.Step][]string{}, names: map[*config.Labor][]string{},
+		needs: map[*config.Step][]string{}, outputs: map[*config.Step][]string{}, names: map[*config.Labor][]string{},
 		tls: newTLSCache(),
 	}
 	for li := range cfg.Labors {
@@ -37,6 +40,10 @@ func New(cfg *config.Config, obs Observer) *Engine {
 			for si := range steps {
 				s := &steps[si]
 				e.needs[s], _ = tmpl.NodeRefs(&s.Config) // a malformed template fails when it renders
+				if s.Foreach != "" && !slices.Contains(e.needs[s], s.Foreach) {
+					e.needs[s] = append(e.needs[s], s.Foreach)
+				}
+				e.outputs[s] = outputs(s)
 				e.names[l] = append(e.names[l], s.Name)
 			}
 		}
@@ -44,8 +51,22 @@ func New(cfg *config.Config, obs Observer) *Engine {
 	return e
 }
 
+// outputs names the variables s sets, which are unavailable when it is skipped.
+func outputs(s *config.Step) []string {
+	m, _ := module.Get(s.Module)
+	o, ok := m.(module.Outputs)
+	if !ok {
+		return nil
+	}
+	cfg := m.NewConfig()
+	if module.DecodeStatic(&s.Config, cfg) != nil {
+		return nil
+	}
+	return o.Outputs(cfg)
+}
+
 // Once runs one cycle of every target in parallel and reports whether all
-// required steps passed.
+// required steps passed. An interrupted cycle did not check everything: it is false.
 func (e *Engine) Once(ctx context.Context) bool {
 	var ok atomic.Bool
 	ok.Store(true)

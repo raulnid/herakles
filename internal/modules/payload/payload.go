@@ -9,6 +9,7 @@ package payload
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/raulnid/herakles/internal/config"
 	"github.com/raulnid/herakles/internal/module"
 )
 
@@ -69,6 +71,10 @@ type Spec struct {
 	As string `yaml:"as"`
 }
 
+func (s *Spec) UnmarshalYAML(n *yaml.Node) error {
+	return config.DecodeFields(n, "payload", map[string]any{"kind": &s.Kind, "size": &s.Size, "as": &s.As})
+}
+
 // Known reports whether kind is registered.
 func Known(kind string) bool { _, ok := lookup(kind); return ok }
 
@@ -76,10 +82,7 @@ func (s *Spec) Validate() error {
 	if _, ok := lookup(s.Kind); !ok {
 		return fmt.Errorf("payload: unknown kind %q", s.Kind)
 	}
-	if s.Size <= 0 || s.Size > MaxSize {
-		return fmt.Errorf("payload: size must be between 1 byte and 4GiB")
-	}
-	return nil
+	return s.Size.Check()
 }
 
 func (s *Spec) ContentType() string { k, _ := lookup(s.Kind); return k.ContentType }
@@ -103,13 +106,30 @@ func (s *Spec) Open() (*Stream, error) {
 		return nil, err
 	}
 	k, _ := lookup(s.Kind)
-	var seed [32]byte
+	var seed [16]byte
 	_, _ = rand.Read(seed[:]) // never fails
-	rng := mrand.NewChaCha8(seed)
+	rng := pcgReader{mrand.NewPCG(binary.LittleEndian.Uint64(seed[:]), binary.LittleEndian.Uint64(seed[8:]))}
 
 	pr, pw := io.Pipe()
 	go func() { pw.CloseWithError(k.Write(pw, int64(s.Size), rng)) }()
 	return &Stream{r: pr, h: sha256.New()}, nil
+}
+
+// pcgReader streams random bytes. Payloads must be incompressible, not secret,
+// and generating them counts in the upload rate, so speed matters more than a cipher.
+type pcgReader struct{ *mrand.PCG }
+
+func (r pcgReader) Read(p []byte) (int, error) {
+	n := len(p)
+	for ; len(p) >= 8; p = p[8:] {
+		binary.LittleEndian.PutUint64(p, r.Uint64())
+	}
+	if len(p) > 0 {
+		var tail [8]byte
+		binary.LittleEndian.PutUint64(tail[:], r.Uint64())
+		copy(p, tail[:])
+	}
+	return n, nil
 }
 
 // Stream hashes and counts the bytes as they are read.
@@ -145,6 +165,17 @@ func (st *Stream) Sum() (sum string, size int64, complete bool) {
 // Size is a byte count written as 1024, 10KB or 5MiB.
 type Size int64
 
+// Templated is the size of an unrendered spec, known only at run time.
+const Templated Size = -1
+
+// Check reports a size no payload can have.
+func (s Size) Check() error {
+	if s <= 0 || s > MaxSize {
+		return errors.New("payload: size must be between 1 byte and 4GiB")
+	}
+	return nil
+}
+
 var (
 	sizeRe   = regexp.MustCompile(`^(\d+)\s*([KMG]i?B|B)?$`)
 	sizeMult = map[string]int64{
@@ -161,7 +192,8 @@ var (
 
 func (s *Size) UnmarshalYAML(n *yaml.Node) error {
 	if module.Templated(n.Value) {
-		return nil // unrendered, during validation: the rendered value is checked at run time
+		*s = Templated
+		return nil
 	}
 	m := sizeRe.FindStringSubmatch(strings.TrimSpace(n.Value))
 	if m == nil {

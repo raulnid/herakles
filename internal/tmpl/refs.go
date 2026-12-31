@@ -2,8 +2,10 @@
 package tmpl
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"net/url"
@@ -16,33 +18,49 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// funcs adds pathescape for values placed in a URL path (text/template has
-// urlquery built in for query strings) and hex digests of a value, for APIs
-// keyed by a hash.
+// funcs adds URL escaping, cryptographic digests/HMAC, base64 encodings and
+// basic string helpers on top of text/template's built-ins (such as urlquery).
 var funcs = template.FuncMap{
-	"pathescape": url.PathEscape,
+	"pathescape": func(v any) string { return url.PathEscape(fmt.Sprint(v)) },
 	"sha256":     func(v any) string { h := sha256.Sum256([]byte(fmt.Sprint(v))); return hex.EncodeToString(h[:]) },
 	"sha512":     func(v any) string { h := sha512.Sum512([]byte(fmt.Sprint(v))); return hex.EncodeToString(h[:]) },
+	"hmac_sha256": func(key, v any) string {
+		mac := hmac.New(sha256.New, []byte(fmt.Sprint(key)))
+		_, _ = fmt.Fprint(mac, v)
+		return hex.EncodeToString(mac.Sum(nil))
+	},
+	"base64":    func(v any) string { return base64.StdEncoding.EncodeToString([]byte(fmt.Sprint(v))) },
+	"base64url": func(v any) string { return base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprint(v))) },
+	"lower":     func(v any) string { return strings.ToLower(fmt.Sprint(v)) },
+	"upper":     func(v any) string { return strings.ToUpper(fmt.Sprint(v)) },
+	"trim":      func(v any) string { return strings.TrimSpace(fmt.Sprint(v)) },
+}
+
+// compiled is a parsed template with the variables it reads.
+type compiled struct {
+	*template.Template
+	refs []string
 }
 
 // parsed caches templates by source: configs never change at runtime, so
 // each template is parsed once. Parsed templates are safe for concurrent use.
 var parsed sync.Map
 
-func parseTemplate(src string) (*template.Template, error) {
+func parseTemplate(src string) (*compiled, error) {
 	if t, ok := parsed.Load(src); ok {
-		return t.(*template.Template), nil
+		return t.(*compiled), nil
 	}
 	t, err := template.New("").Option("missingkey=error").Funcs(funcs).Parse(src)
 	if err != nil {
 		return nil, err
 	}
-	parsed.Store(src, t)
-	return t, nil
+	c := &compiled{Template: t, refs: refsOf(t)}
+	parsed.Store(src, c)
+	return c, nil
 }
 
 // Refs returns the top-level variable names a template reads as .vars.NAME
-// or $.vars.NAME, in order of first use.
+// or $.vars.NAME, or index .vars "NAME", in order of first use.
 //
 // shortcut: inside with/range the dot changes and .vars.X is still reported;
 // upgrade if someone rebinds dot to a map that has its own vars key.
@@ -51,7 +69,7 @@ func Refs(src string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return refsOf(t), nil
+	return slices.Clone(t.refs), nil
 }
 
 func refsOf(t *template.Template) []string {
@@ -72,7 +90,7 @@ func NodeUses(n *yaml.Node, root string) bool {
 	found := false
 	_ = eachTemplate(n, func(s *yaml.Node) error {
 		if t, err := parseTemplate(s.Value); err == nil {
-			fields(t, func(ident []string) { found = found || ident[0] == root })
+			fields(t.Template, func(ident []string) { found = found || ident[0] == root })
 		}
 		return nil
 	})
@@ -100,6 +118,9 @@ func fields(t *template.Template, add func(ident []string)) {
 				}
 			}
 		case *parse.CommandNode:
+			if name, ok := indexedVar(n.Args); ok {
+				add([]string{"vars", name})
+			}
 			for _, a := range n.Args {
 				walk(a)
 			}
@@ -122,6 +143,19 @@ func fields(t *template.Template, add func(ident []string)) {
 	if t.Tree != nil { //nolint:staticcheck // nil check needs the field
 		walk(t.Root)
 	}
+}
+
+// indexedVar returns NAME for index .vars "NAME", which would render a missing
+// variable as <no value>.
+func indexedVar(args []parse.Node) (string, bool) {
+	if len(args) < 3 || args[0].String() != "index" {
+		return "", false
+	}
+	name, ok := args[2].(*parse.StringNode)
+	if !ok || (args[1].String() != ".vars" && args[1].String() != "$.vars") {
+		return "", false
+	}
+	return name.Text, true
 }
 
 func walkBranch(b *parse.BranchNode, walk func(parse.Node)) {

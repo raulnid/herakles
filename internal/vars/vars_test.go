@@ -1,6 +1,8 @@
 package vars
 
 import (
+	"bytes"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,5 +110,35 @@ func TestSecretListMaskedPerItem(t *testing.T) {
 	v.Set("ids", Value{Raw: []any{"alpha-1", "beta-22"}, Secret: true})
 	if got := v.Redact("delete beta-22 then alpha-1"); got != "delete *** then ***" {
 		t.Errorf("Redact = %q", got)
+	}
+}
+
+func TestSecretNestedObjectsAndEncodings(t *testing.T) {
+	v := New()
+	v.Set("creds", Value{
+		Raw: map[string]any{
+			"password": `a<b"c&d`,
+			"tokens":   []any{"tok-nested-999"},
+		},
+		Secret: true,
+	})
+	b64 := base64.StdEncoding.EncodeToString([]byte("tok-nested-999"))
+	b64url := base64.RawURLEncoding.EncodeToString([]byte("tok-nested-999"))
+	in := `raw=a<b"c&d json_plain="a<b\"c&d" json_html="a\u003cb\"c\u0026d" b64=` + b64 + ` b64url=` + b64url + ` nested=tok-nested-999`
+	got := v.Redact(in)
+	want := `raw=*** json_plain="***" json_html="***" b64=*** b64url=*** nested=***`
+	if got != want {
+		t.Errorf("Redact =\n  %s\nwant:\n  %s", got, want)
+	}
+}
+
+func TestResolveRejectsOversizedFile(t *testing.T) {
+	big := filepath.Join(t.TempDir(), "huge")
+	if err := os.WriteFile(big, bytes.Repeat([]byte("a"), maxVarFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Resolve(map[string]config.Var{"k": {File: big}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("oversized var file err = %v, want limit error", err)
 	}
 }

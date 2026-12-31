@@ -3,6 +3,7 @@ package vars
 import (
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"slices"
@@ -10,6 +11,10 @@ import (
 
 	"github.com/raulnid/herakles/internal/config"
 )
+
+// maxVarFileBytes caps file-backed variable reads so an accidental huge file
+// or special device cannot OOM the process.
+const maxVarFileBytes = 1 << 20
 
 // Resolve builds a fresh Vars for one cycle of one target. Target vars
 // override global ones. Files and environment variables are read on every
@@ -28,7 +33,7 @@ func Resolve(global, target map[string]config.Var) (*Vars, error) {
 		var raw any
 		switch {
 		case src.File != "":
-			b, err := os.ReadFile(src.File)
+			b, err := readBounded(src.File, maxVarFileBytes)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("var %q: %w", name, err))
 				continue
@@ -48,4 +53,20 @@ func Resolve(global, target map[string]config.Var) (*Vars, error) {
 		v.Set(name, Value{Raw: raw, Secret: src.Secret || src.File != ""})
 	}
 	return v, errors.Join(errs...)
+}
+
+func readBounded(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%s: exceeds %d byte limit", path, limit)
+	}
+	return b, nil
 }
