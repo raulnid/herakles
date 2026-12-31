@@ -84,16 +84,16 @@ func New(reg prometheus.Registerer) *Metrics {
 func (m *Metrics) StepStart(engine.StepReport) {}
 
 func (m *Metrics) StepEnd(r engine.StepReport) {
-	l := prometheus.Labels{"target": r.Target, "labor": r.Labor, "step": r.Step}
+	l := []string{r.Target, r.Labor, r.Step}
 	count(m.stepRuns, r.Status, r.Target, r.Labor, r.Step)
 	if r.Status == engine.Skipped {
-		m.stepSkipped.With(l).Set(1)
+		m.stepSkipped.WithLabelValues(l...).Set(1)
 		return
 	}
-	m.stepSkipped.With(l).Set(0)
-	m.stepDuration.With(l).Observe(r.Duration.Seconds())
-	m.stepLastDuration.With(l).Set(r.Duration.Seconds())
-	m.stepSuccess.With(l).Set(bool01(r.Status == engine.OK))
+	m.stepSkipped.WithLabelValues(l...).Set(0)
+	m.stepDuration.WithLabelValues(l...).Observe(r.Duration.Seconds())
+	m.stepLastDuration.WithLabelValues(l...).Set(r.Duration.Seconds())
+	m.stepSuccess.WithLabelValues(l...).Set(bool01(r.Status == engine.OK))
 	for phase, d := range r.Phases {
 		m.stepPhase.WithLabelValues(r.Target, r.Labor, r.Step, phase).Set(d.Seconds())
 	}
@@ -101,8 +101,8 @@ func (m *Metrics) StepEnd(r engine.StepReport) {
 		m.transferRate.WithLabelValues(r.Target, r.Labor, r.Step, t.Direction).Set(t.BytesPerSecond())
 	}
 	if r.Cert != nil {
-		m.certExpiry.With(l).Set(float64(r.Cert.NotAfter.Unix()))
-		m.certNotBefore.With(l).Set(float64(r.Cert.NotBefore.Unix()))
+		m.certExpiry.WithLabelValues(l...).Set(float64(r.Cert.NotAfter.Unix()))
+		m.certNotBefore.WithLabelValues(l...).Set(float64(r.Cert.NotBefore.Unix()))
 	}
 }
 
@@ -113,12 +113,12 @@ func (m *Metrics) LaborEnd(r engine.LaborReport) {
 	if r.Status == engine.Skipped {
 		return
 	}
-	l := prometheus.Labels{"target": r.Target, "labor": r.Labor}
-	m.laborSuccess.With(l).Set(bool01(r.Status == engine.OK))
-	m.laborDuration.With(l).Observe(r.Duration.Seconds())
-	m.laborLastDur.With(l).Set(r.Duration.Seconds())
+	l := []string{r.Target, r.Labor}
+	m.laborSuccess.WithLabelValues(l...).Set(bool01(r.Status == engine.OK))
+	m.laborDuration.WithLabelValues(l...).Observe(r.Duration.Seconds())
+	m.laborLastDur.WithLabelValues(l...).Set(r.Duration.Seconds())
 	if r.Status == engine.OK {
-		m.laborLastSuccess.With(l).Set(float64(time.Now().Unix()))
+		m.laborLastSuccess.WithLabelValues(l...).Set(float64(time.Now().Unix()))
 	}
 	for _, s := range r.Steps {
 		m.laborFailedStep.WithLabelValues(r.Target, r.Labor, s).Set(bool01(s == r.FailedStep))
@@ -137,8 +137,10 @@ func (m *Metrics) CycleEnd(r engine.CycleReport) {
 // count increments the series of status and creates the other results at 0:
 // rate() cannot see the first failure of a series that is born at 1.
 func count(c *prometheus.CounterVec, status engine.Status, labels ...string) {
+	labels = append(labels, "")
 	for _, s := range []engine.Status{engine.OK, engine.Failed, engine.Skipped} {
-		v := c.WithLabelValues(append(labels, s.String())...)
+		labels[len(labels)-1] = s.String()
+		v := c.WithLabelValues(labels...)
 		if s == status {
 			v.Inc()
 		}

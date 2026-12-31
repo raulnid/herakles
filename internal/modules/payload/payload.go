@@ -9,6 +9,7 @@ package payload
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -103,13 +104,30 @@ func (s *Spec) Open() (*Stream, error) {
 		return nil, err
 	}
 	k, _ := lookup(s.Kind)
-	var seed [32]byte
+	var seed [16]byte
 	_, _ = rand.Read(seed[:]) // never fails
-	rng := mrand.NewChaCha8(seed)
+	rng := pcgReader{mrand.NewPCG(binary.LittleEndian.Uint64(seed[:]), binary.LittleEndian.Uint64(seed[8:]))}
 
 	pr, pw := io.Pipe()
 	go func() { pw.CloseWithError(k.Write(pw, int64(s.Size), rng)) }()
 	return &Stream{r: pr, h: sha256.New()}, nil
+}
+
+// pcgReader streams random bytes. Payloads must be incompressible, not secret,
+// and generating them counts in the upload rate, so speed matters more than a cipher.
+type pcgReader struct{ *mrand.PCG }
+
+func (r pcgReader) Read(p []byte) (int, error) {
+	n := len(p)
+	for ; len(p) >= 8; p = p[8:] {
+		binary.LittleEndian.PutUint64(p, r.Uint64())
+	}
+	if len(p) > 0 {
+		var tail [8]byte
+		binary.LittleEndian.PutUint64(tail[:], r.Uint64())
+		copy(p, tail[:])
+	}
+	return n, nil
 }
 
 // Stream hashes and counts the bytes as they are read.

@@ -49,13 +49,16 @@ func incompressible(t *testing.T, b []byte) {
 }
 
 func TestRandom(t *testing.T) {
-	b, st := generate(t, "random", 1<<20)
-	if len(b) != 1<<20 {
+	b, st := generate(t, "random", 1<<20+5) // the generator works in 8-byte words
+	if len(b) != 1<<20+5 {
 		t.Errorf("size = %d", len(b))
+	}
+	if bytes.Equal(b[1<<20:], make([]byte, 5)) {
+		t.Error("the last partial word is not random")
 	}
 	checkSum(t, b, st)
 	incompressible(t, b)
-	other, _ := generate(t, "random", 1<<20)
+	other, _ := generate(t, "random", 1<<20+5)
 	if bytes.Equal(b, other) {
 		t.Error("two payloads are identical")
 	}

@@ -297,7 +297,7 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	if c.Assert.Size != nil {
 		expectedSize = *c.Assert.Size
 	}
-	rb, readErr := readBody(resp.Body, c.needsBody(), c.hashes(), c.downloads(), expectedSize)
+	rb, readErr := readBody(resp.Body, resp.ContentLength, c.needsBody(), c.hashes(), c.downloads(), expectedSize)
 	// The response may hold secrets this step was about to set: an error about it must not show them.
 	rb.mask = sync.OnceValue(func() *vars.Vars {
 		return env.Vars.With(append(basicSecrets, c.freshSecrets(resp, rb)...)...)
@@ -396,7 +396,7 @@ func (c *Config) check(resp *http.Response, rb *respBody) (map[string]vars.Value
 		if err != nil {
 			return nil, err
 		}
-		if check.contains != "" && !strings.Contains(text, check.contains) {
+		if check.contains != "" && !bytes.Contains(text, []byte(check.contains)) {
 			return nil, fmt.Errorf("assert body does not contain %q%s", check.contains, rb.excerpt())
 		}
 		if check.matches != "" {
@@ -404,7 +404,7 @@ func (c *Config) check(resp *http.Response, rb *respBody) (map[string]vars.Value
 			if err != nil {
 				return nil, fmt.Errorf("assert matches %q: %w", check.matches, err)
 			}
-			if !re.MatchString(text) {
+			if !re.Match(text) {
 				return nil, fmt.Errorf("assert body does not match %q%s", check.matches, rb.excerpt())
 			}
 		}

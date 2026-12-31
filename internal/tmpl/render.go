@@ -29,17 +29,22 @@ func Render(n *yaml.Node, data map[string]any) (*yaml.Node, error) {
 		if err != nil {
 			return err
 		}
-		for _, name := range refsOf(t) {
+		for _, name := range t.refs {
 			if _, ok := vars[name]; !ok {
 				return &UndefinedError{Name: name}
 			}
+		}
+		v, _ := soleValue(t.Template, data)
+		if str, ok := v.(string); ok {
+			s.Value = str
+			return nil
 		}
 		var b strings.Builder
 		if err := t.Execute(&b, data); err != nil {
 			return err
 		}
 		s.Value = b.String()
-		if v, ok := soleValue(t, data); ok && isScalarNonString(v) {
+		if isScalarNonString(v) {
 			s.Tag, s.Style = "", 0 // let YAML resolve the number or bool again
 		}
 		return nil

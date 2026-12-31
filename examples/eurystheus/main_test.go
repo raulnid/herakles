@@ -21,7 +21,7 @@ import (
 )
 
 // loadExample loads examples/herakles.yaml pointed at a test server.
-func loadExample(t *testing.T, url string) *config.Config {
+func loadExample(t testing.TB, url string) *config.Config {
 	t.Helper()
 	cfg, err := config.Load("../herakles.yaml")
 	if err != nil {

@@ -51,12 +51,13 @@ type respBody struct {
 // readBody hashes only when asked: sha256 of a large download costs CPU for nothing.
 // Reads are always bounded so an untrusted server or decompression bomb cannot
 // stream unbounded data into memory or CPU.
-func readBody(r io.Reader, keepJSON, hash, measure bool, expectedSize int64) (*respBody, error) {
+// length is the announced Content-Length, or -1: it only sizes the prefix buffer.
+func readBody(r io.Reader, length int64, keepJSON, hash, measure bool, expectedSize int64) (*respBody, error) {
 	keep := excerptLen
 	if keepJSON {
 		keep = maxJSON + 1
 	}
-	p := &prefix{max: keep}
+	p := &prefix{max: keep, b: make([]byte, 0, min(max(length, 0), int64(keep)))}
 	var w io.Writer = p
 	var sumFn func() string
 	if hash {
@@ -127,11 +128,11 @@ func deeperThan(levels int, v any) bool {
 	return false
 }
 
-func (rb *respBody) text() (string, error) {
+func (rb *respBody) text() ([]byte, error) {
 	if len(rb.head) > maxJSON {
-		return "", fmt.Errorf("response body over %d bytes, too large for text assertion", maxJSON)
+		return nil, fmt.Errorf("response body over %d bytes, too large for text assertion", maxJSON)
 	}
-	return string(rb.head), nil
+	return rb.head, nil
 }
 
 // excerpt is the first bytes of the body for error messages, on one line.

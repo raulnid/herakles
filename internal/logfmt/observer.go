@@ -28,12 +28,13 @@ var _ engine.Observer = Observer{}
 
 func NewObserver(l *slog.Logger) Observer { return Observer{log: l} }
 
-func (o Observer) step(r engine.StepReport) *slog.Logger {
+// step returns the attributes of the left zone.
+func step(r engine.StepReport) []any {
 	pos := "fin"
 	if !r.Finally {
 		pos = fmt.Sprintf("%d/%d", r.N, r.Total)
 	}
-	return o.log.With(KeyTarget, r.Target, KeyLabor, r.Labor, KeyPos, pos, KeyStep, r.Step)
+	return []any{KeyTarget, r.Target, KeyLabor, r.Labor, KeyPos, pos, KeyStep, r.Step}
 }
 
 func (o Observer) StepStart(r engine.StepReport) {
@@ -41,14 +42,14 @@ func (o Observer) StepStart(r engine.StepReport) {
 	if len(r.Needs) > 0 {
 		msg += "  needs: " + strings.Join(r.Needs, ", ")
 	}
-	o.step(r).Info(msg)
+	o.log.Info(msg, step(r)...)
 }
 
 func (o Observer) StepEnd(r engine.StepReport) {
-	l := o.step(r)
+	l := step(r)
 	switch {
 	case r.Status == engine.Skipped:
-		l.Info(MarkSkipped + " skipped: " + r.Reason)
+		o.log.Info(MarkSkipped+" skipped: "+r.Reason, l...)
 	case r.Status == engine.OK:
 		msg := MarkOK + " " + Dur(r.Duration)
 		if len(r.Captured) > 0 {
@@ -57,35 +58,35 @@ func (o Observer) StepEnd(r engine.StepReport) {
 		for _, t := range r.Transfers {
 			msg += fmt.Sprintf("  %s %s", map[string]string{"upload": "up", "download": "down"}[t.Direction], Rate(t.BytesPerSecond()))
 		}
-		l.Info(msg)
+		o.log.Info(msg, l...)
 	case r.Optional:
-		l.Warn(fmt.Sprintf("%s failed after %s (optional, labor goes on): %s%s", MarkOptional, Dur(r.Duration), r.Reason, trace(r)))
+		o.log.Warn(fmt.Sprintf("%s failed after %s (optional, labor goes on): %s%s", MarkOptional, Dur(r.Duration), r.Reason, trace(r)), l...)
 	default:
-		l.Error(fmt.Sprintf("%s FAILED after %s: %s%s", MarkFailed, Dur(r.Duration), r.Reason, trace(r)))
+		o.log.Error(fmt.Sprintf("%s FAILED after %s: %s%s", MarkFailed, Dur(r.Duration), r.Reason, trace(r)), l...)
 	}
 }
 
 func (o Observer) LaborEnd(r engine.LaborReport) {
-	l := o.log.With(KeyTarget, r.Target, KeyLabor, r.Labor)
+	l := []any{KeyTarget, r.Target, KeyLabor, r.Labor}
 	switch r.Status {
 	case engine.OK:
-		l.Info(fmt.Sprintf("%s ok in %s", MarkEnd, Dur(r.Duration)))
+		o.log.Info(fmt.Sprintf("%s ok in %s", MarkEnd, Dur(r.Duration)), l...)
 	case engine.Failed:
-		l.Error(fmt.Sprintf("%s FAILED at %q after %s", MarkEnd, r.FailedStep, Dur(r.Duration)))
+		o.log.Error(fmt.Sprintf("%s FAILED at %q after %s", MarkEnd, r.FailedStep, Dur(r.Duration)), l...)
 	default:
-		l.Info(fmt.Sprintf("%s skipped: %s", MarkEnd, r.Reason))
+		o.log.Info(fmt.Sprintf("%s skipped: %s", MarkEnd, r.Reason), l...)
 	}
 }
 
 func (o Observer) CycleEnd(r engine.CycleReport) {
-	l := o.log.With(KeyTarget, r.Target, KeyLabor, "(cycle)")
+	l := []any{KeyTarget, r.Target, KeyLabor, "(cycle)"}
 	switch {
 	case r.Err != nil:
-		l.Error(fmt.Sprintf("%s FAILED: %s", MarkEnd, strings.ReplaceAll(r.Err.Error(), "\n", "; ")))
+		o.log.Error(fmt.Sprintf("%s FAILED: %s", MarkEnd, strings.ReplaceAll(r.Err.Error(), "\n", "; ")), l...)
 	case r.OK:
-		l.Info(fmt.Sprintf("%s ok in %s", MarkEnd, Dur(r.Duration)))
+		o.log.Info(fmt.Sprintf("%s ok in %s", MarkEnd, Dur(r.Duration)), l...)
 	default:
-		l.Error(fmt.Sprintf("%s FAILED in %s", MarkEnd, Dur(r.Duration)))
+		o.log.Error(fmt.Sprintf("%s FAILED in %s", MarkEnd, Dur(r.Duration)), l...)
 	}
 }
 

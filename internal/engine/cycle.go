@@ -142,7 +142,9 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 		return end(Failed, fmt.Sprintf("unknown module %q", s.Module))
 	}
 	skip := func(reason string) StepReport {
-		r.markUnavailable(m, s)
+		for _, name := range r.e.outputs[s] {
+			r.unavailable[name] = true
+		}
 		return end(Skipped, reason)
 	}
 	if r.target.Safe && s.Mutating {
@@ -297,20 +299,6 @@ func (r *run) maskYAMLCuts(s string) string {
 	return yamlCut.ReplaceAllStringFunc(s, func(q string) string {
 		return "`" + r.vars.RedactCut(q[1:len(q)-4]) + "...`"
 	})
-}
-
-func (r *run) markUnavailable(m module.Module, s *config.Step) {
-	o, ok := m.(module.Outputs)
-	if !ok {
-		return
-	}
-	cfg := m.NewConfig()
-	if module.DecodeStatic(&s.Config, cfg) != nil {
-		return
-	}
-	for _, name := range o.Outputs(cfg) {
-		r.unavailable[name] = true
-	}
 }
 
 func randomHex(n int) string {

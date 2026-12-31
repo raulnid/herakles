@@ -36,20 +36,27 @@ var funcs = template.FuncMap{
 	"trim":      func(v any) string { return strings.TrimSpace(fmt.Sprint(v)) },
 }
 
+// compiled is a parsed template with the variables it reads.
+type compiled struct {
+	*template.Template
+	refs []string
+}
+
 // parsed caches templates by source: configs never change at runtime, so
 // each template is parsed once. Parsed templates are safe for concurrent use.
 var parsed sync.Map
 
-func parseTemplate(src string) (*template.Template, error) {
+func parseTemplate(src string) (*compiled, error) {
 	if t, ok := parsed.Load(src); ok {
-		return t.(*template.Template), nil
+		return t.(*compiled), nil
 	}
 	t, err := template.New("").Option("missingkey=error").Funcs(funcs).Parse(src)
 	if err != nil {
 		return nil, err
 	}
-	parsed.Store(src, t)
-	return t, nil
+	c := &compiled{Template: t, refs: refsOf(t)}
+	parsed.Store(src, c)
+	return c, nil
 }
 
 // Refs returns the top-level variable names a template reads as .vars.NAME
@@ -62,7 +69,7 @@ func Refs(src string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return refsOf(t), nil
+	return slices.Clone(t.refs), nil
 }
 
 func refsOf(t *template.Template) []string {
@@ -83,7 +90,7 @@ func NodeUses(n *yaml.Node, root string) bool {
 	found := false
 	_ = eachTemplate(n, func(s *yaml.Node) error {
 		if t, err := parseTemplate(s.Value); err == nil {
-			fields(t, func(ident []string) { found = found || ident[0] == root })
+			fields(t.Template, func(ident []string) { found = found || ident[0] == root })
 		}
 		return nil
 	})

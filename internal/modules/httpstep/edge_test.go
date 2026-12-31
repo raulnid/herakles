@@ -133,7 +133,7 @@ func FuzzResponse(f *testing.F) {
 	f.Add([]byte(`[18446744073709551616,1E+2]`), "SHA-256=x,sha-256=y")
 	f.Fuzz(func(_ *testing.T, body []byte, digest string) {
 		_, _ = parseDigest(digest)
-		rb, err := readBody(bytes.NewReader(body), true, true, true, 0)
+		rb, err := readBody(bytes.NewReader(body), -1, true, true, true, 0)
 		if err != nil {
 			return
 		}
