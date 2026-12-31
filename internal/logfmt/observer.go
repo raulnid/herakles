@@ -85,6 +85,8 @@ func (o Observer) CycleEnd(r engine.CycleReport) {
 		o.log.Error(fmt.Sprintf("%s FAILED: %s", MarkEnd, strings.ReplaceAll(r.Err.Error(), "\n", "; ")), l...)
 	case r.OK:
 		o.log.Info(fmt.Sprintf("%s ok in %s", MarkEnd, Dur(r.Duration)), l...)
+	case r.Interrupted:
+		o.log.Info(MarkEnd+" skipped: shutting down", l...)
 	default:
 		o.log.Error(fmt.Sprintf("%s FAILED in %s", MarkEnd, Dur(r.Duration)), l...)
 	}

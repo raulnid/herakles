@@ -112,7 +112,9 @@ func normHost(host string) string {
 }
 
 type Result struct {
-	Err      error
+	Err error
+	// Captured values. With Err set, those of a mutating step reach the cleanup
+	// steps only: fill in what is needed to undo what the step did.
 	Captured map[string]vars.Value
 	// Phases of the last network request, e.g. dns, connect, tls, wait, transfer, total.
 	Phases    map[string]time.Duration

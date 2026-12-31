@@ -24,6 +24,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	cfgfile "github.com/raulnid/herakles/internal/config"
 	"github.com/raulnid/herakles/internal/module"
 	"github.com/raulnid/herakles/internal/vars"
 )
@@ -53,7 +54,7 @@ type Capture struct {
 type Assert struct {
 	// Status lists accepted codes. Empty means any 2xx. Use it for expected
 	// failures too: [401, 403] checks that a request is rejected.
-	Status   []int                   `yaml:"status"`
+	Status   Codes                   `yaml:"status"`
 	Headers  map[string]HeaderAssert `yaml:"headers"`  // header name -> check
 	JSONPath map[string]any          `yaml:"jsonpath"` // path -> expected value
 	Contains module.NonEmpty         `yaml:"contains"` // substring required in response body (up to 1 MiB)
@@ -68,6 +69,20 @@ type Assert struct {
 	// OnStatus adds checks for one accepted code only: with status [200, 404],
 	// a 404 can be required to carry the API's "not found" message.
 	OnStatus map[int]StatusAssert `yaml:"on_status"`
+}
+
+// Codes lists status codes. A templated one is unknown until run time and
+// counts as 0.
+type Codes []int
+
+func (c *Codes) UnmarshalYAML(n *yaml.Node) error {
+	err := n.Decode((*[]int)(c)) // leaves out what is not a number
+	for _, code := range n.Content {
+		if module.Templated(code.Value) {
+			*c = append(*c, 0)
+		}
+	}
+	return err
 }
 
 type StatusAssert struct {
@@ -97,31 +112,9 @@ func (h *HeaderAssert) UnmarshalYAML(n *yaml.Node) error {
 		h.Equals = &s
 		return nil
 	}
-	if n.Kind != yaml.MappingNode {
-		return fmt.Errorf("line %d: header assert must be a string or mapping", n.Line)
-	}
-	for i := 0; i < len(n.Content); i += 2 {
-		k, v := n.Content[i], n.Content[i+1]
-		var err error
-		switch k.Value {
-		case "equals":
-			err = v.Decode(&h.Equals)
-		case "contains":
-			err = v.Decode(&h.Contains)
-		case "matches":
-			err = v.Decode(&h.Matches)
-		case "present":
-			err = v.Decode(&h.Present)
-		case "absent":
-			err = v.Decode(&h.Absent)
-		default:
-			return fmt.Errorf("line %d: field %s not found in header assert", k.Line, k.Value)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return cfgfile.DecodeFields(n, "header assert", map[string]any{
+		"equals": &h.Equals, "contains": &h.Contains, "matches": &h.Matches, "present": &h.Present, "absent": &h.Absent,
+	})
 }
 
 type Module struct{}
@@ -149,7 +142,7 @@ func (c *Config) hashes() bool { return c.Assert.SHA256 != "" || c.Assert.SHA256
 func (Module) Validate(cfg any) error {
 	c := cfg.(*Config)
 	var errs []error
-	if c.URL != "" && !module.Templated(c.URL) {
+	if !module.Templated(c.URL) {
 		if err := validateURL(c.URL); err != nil {
 			errs = append(errs, err)
 		}
@@ -181,6 +174,9 @@ func (Module) Validate(cfg any) error {
 			errs = append(errs, fmt.Errorf("assert sha256 %q: want 64 hex characters", s))
 		}
 	}
+	if s := c.Assert.Size; s != nil && *s < 0 {
+		errs = append(errs, fmt.Errorf("assert size %d: must not be negative", *s))
+	}
 	errs = append(errs, validateHeaders("assert", c.Assert.Headers)...)
 	errs = append(errs, validatePaths("assert", c.Assert.JSONPath)...)
 	if c.Assert.Matches != "" && !module.Templated(string(c.Assert.Matches)) {
@@ -189,7 +185,7 @@ func (Module) Validate(cfg any) error {
 		}
 	}
 	for code, sa := range c.Assert.OnStatus {
-		if !slices.Contains(c.Assert.Status, code) && (len(c.Assert.Status) > 0 || code/100 != 2) {
+		if !slices.Contains(c.Assert.Status, code) && !slices.Contains(c.Assert.Status, 0) && (len(c.Assert.Status) > 0 || code/100 != 2) {
 			errs = append(errs, fmt.Errorf("assert on_status %d: not an accepted status", code))
 		}
 		where := fmt.Sprintf("assert on_status %d", code)
@@ -277,10 +273,13 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 		req.Header.Set("Content-Type", body.ctype)
 	}
 	for k, v := range c.Headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v // net/http ignores it among the headers
+		}
 		req.Header.Set(k, v)
 	}
-	basicSecrets := derivedBasicSecrets(req.Header, env.Vars)
 
+	basicSecrets := derivedBasicSecrets(req.Header, env.Vars)
 	tr.begin()
 	follow := c.FollowRedirects == nil || *c.FollowRedirects
 	resp, err := withSafeRedirects(env, follow).Do(req)
@@ -316,6 +315,9 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	}
 	if res.Captured, res.Err = c.check(resp, rb); res.Err != nil {
 		res.Err = masked(res.Err, rb.mask())
+		if resp.StatusCode/100 == 2 && c.accepts(resp.StatusCode) { // the server did it: cleanup needs the id
+			res.Captured = c.available(resp, rb)
+		}
 		return res
 	}
 	outs, err := body.outputs()
@@ -350,9 +352,16 @@ func (c *Config) capturesJSON() bool {
 	return false
 }
 
+func (c *Config) accepts(status int) bool {
+	if len(c.Assert.Status) == 0 {
+		return status/100 == 2
+	}
+	return slices.Contains(c.Assert.Status, status)
+}
+
 // check applies assertions in order and then captures.
 func (c *Config) check(resp *http.Response, rb *respBody) (map[string]vars.Value, error) {
-	if ok := slices.Contains(c.Assert.Status, resp.StatusCode); !ok && (len(c.Assert.Status) > 0 || resp.StatusCode/100 != 2) {
+	if !c.accepts(resp.StatusCode) {
 		want := "2xx"
 		if len(c.Assert.Status) > 0 {
 			want = fmt.Sprint(c.Assert.Status)
@@ -366,11 +375,13 @@ func (c *Config) check(resp *http.Response, rb *respBody) (map[string]vars.Value
 		return nil, fmt.Errorf("body sha256 %s, want %s", rb.sha256, strings.ToLower(string(c.Assert.SHA256)))
 	}
 	if h := string(c.Assert.SHA256Header); h != "" {
-		v := resp.Header.Get(h)
-		if v == "" {
-			return nil, fmt.Errorf("assert sha256_header: header %s not in response", h)
+		err := fmt.Errorf("header %s not in response", h)
+		var want string
+		for _, v := range resp.Header.Values(h) { // a list header may be split over several lines
+			if want, err = parseDigest(v); err == nil {
+				break
+			}
 		}
-		want, err := parseDigest(v)
 		if err != nil {
 			return nil, fmt.Errorf("assert sha256_header %s: %w", h, err)
 		}
@@ -410,7 +421,7 @@ func (c *Config) check(resp *http.Response, rb *respBody) (map[string]vars.Value
 		}
 	}
 
-	var doc any
+	var doc *document
 	if len(c.Assert.JSONPath) > 0 || len(onStatus.JSONPath) > 0 || c.capturesJSON() {
 		var err error
 		if doc, err = rb.json(); err != nil {
@@ -432,26 +443,12 @@ func (c *Config) check(resp *http.Response, rb *respBody) (map[string]vars.Value
 	captured := map[string]vars.Value{}
 	for _, name := range slices.Sorted(maps.Keys(c.Capture)) {
 		cp := c.Capture[name]
-		var raw any
-		switch {
-		case cp.Status:
-			raw = resp.StatusCode
-		case cp.Header != "":
-			if raw = resp.Header.Get(cp.Header); raw == "" {
-				return nil, fmt.Errorf("capture %q: header %s not in response", name, cp.Header)
+		raw, err := cp.value(resp, doc)
+		if err != nil {
+			if cp.JSONPath != "" {
+				err = fmt.Errorf("%w%s", err, rb.excerpt())
 			}
-		case cp.All:
-			x, err := compile(cp.JSONPath)
-			if err != nil {
-				return nil, fmt.Errorf("capture %q: jsonpath %s: %w", name, cp.JSONPath, err)
-			}
-			raw = append([]any{}, get(x, cp.JSONPath, doc)...) // never nil: no match is an empty list
-		default:
-			v, err := first(doc, cp.JSONPath)
-			if err != nil {
-				return nil, fmt.Errorf("capture %q: %w%s", name, err, rb.excerpt())
-			}
-			raw = v
+			return nil, fmt.Errorf("capture %q: %w", name, err)
 		}
 		captured[name] = vars.Value{Raw: raw, Secret: cp.Secret}
 	}
@@ -478,8 +475,43 @@ func (c *Config) freshSecrets(resp *http.Response, rb *respBody) []any {
 				continue
 			}
 			if x, err := compile(cp.JSONPath); err == nil {
-				out = append(out, get(x, cp.JSONPath, doc)...)
+				out = append(out, doc.get(x)...)
 			}
+		}
+	}
+	return out
+}
+
+func (cp Capture) value(resp *http.Response, doc *document) (any, error) {
+	switch {
+	case cp.Status:
+		return resp.StatusCode, nil
+	case cp.Header != "":
+		v := resp.Header.Get(cp.Header)
+		if v == "" {
+			return nil, fmt.Errorf("header %s not in response", cp.Header)
+		}
+		return v, nil
+	case cp.All:
+		x, err := compile(cp.JSONPath)
+		if err != nil {
+			return nil, fmt.Errorf("jsonpath %s: %w", cp.JSONPath, err)
+		}
+		return doc.get(x), nil // never nil: no match is an empty list
+	}
+	return first(doc, cp.JSONPath)
+}
+
+// available returns the captures the response has, whatever else is wrong with it.
+func (c *Config) available(resp *http.Response, rb *respBody) map[string]vars.Value {
+	doc, err := rb.json()
+	out := map[string]vars.Value{}
+	for name, cp := range c.Capture {
+		if cp.JSONPath != "" && err != nil {
+			continue
+		}
+		if raw, err := cp.value(resp, doc); err == nil {
+			out[name] = vars.Value{Raw: raw, Secret: cp.Secret}
 		}
 	}
 	return out
@@ -635,7 +667,7 @@ func checkRedirectHost(host string, p module.RedirectPolicy) error {
 // differs from base64(secret) due to alignment).
 func derivedBasicSecrets(h http.Header, v *vars.Vars) []any {
 	if v == nil {
-		return nil
+		v = vars.New()
 	}
 	var out []any
 	for _, name := range []string{"Authorization", "Proxy-Authorization"} {

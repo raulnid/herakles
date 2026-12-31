@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -28,15 +29,18 @@ const maxItems = 1000
 // run is the state of one cycle of one target. Nothing survives the cycle.
 type run struct {
 	e      *Engine
-	stop   <-chan struct{} // closed on shutdown, which cleanup steps do not see in their context
 	target config.Target
+	stop   context.Context // ends on shutdown, also while cleanup goes on
 	vars   *vars.Vars
 	cycle  map[string]any
 	client *http.Client
 	// unavailable holds outputs of skipped steps: steps that need them are
 	// skipped too instead of failing.
 	unavailable map[string]bool
-	traceID     string // of the labor running now; labors of a target run in sequence
+	// leftover holds what failed mutating steps captured, such as the id of a
+	// resource whose creation then failed an assert. Only cleanup sees it.
+	leftover map[string]vars.Value
+	traceID  string // of the labor running now; labors of a target run in sequence
 }
 
 // cycle runs every labor of one target once and reports whether all required
@@ -53,14 +57,15 @@ func (e *Engine) cycle(ctx context.Context, t config.Target) bool {
 		return false
 	}
 	r := &run{
-		e: e, stop: ctx.Done(), target: t, vars: v,
+		e: e, target: t, stop: ctx, vars: v,
 		cycle:       map[string]any{"id": randomHex(4), "start": start.Unix()},
 		client:      client,
 		unavailable: map[string]bool{},
+		leftover:    map[string]vars.Value{},
 	}
 	defer r.client.CloseIdleConnections()
 
-	ok := true
+	ok, interrupted := true, false
 	var stoppedBy string
 	for i := range e.cfg.Labors {
 		l := &e.cfg.Labors[i]
@@ -72,14 +77,17 @@ func (e *Engine) cycle(ctx context.Context, t config.Target) bool {
 		case stoppedBy != "":
 			reason = fmt.Sprintf("labor %q failed", stoppedBy)
 		case ctx.Err() != nil:
-			reason = "shutting down"
+			reason, interrupted = "shutting down", true
 		}
 		if reason != "" {
 			e.obs.LaborEnd(LaborReport{Target: t.Name, Labor: l.Name, Status: Skipped, Reason: reason, Steps: e.names[l]})
 			continue
 		}
-		if r.labor(ctx, l) == Failed {
+		switch r.labor(ctx, l) {
+		case Failed:
 			ok, stoppedBy = false, l.Name
+		case Skipped:
+			interrupted = true
 		}
 	}
 	// Finalizers (logout and the like) run whatever happened, even on shutdown.
@@ -88,12 +96,12 @@ func (e *Engine) cycle(ctx context.Context, t config.Target) bool {
 			ok = false
 		}
 	}
-	rep := CycleReport{Target: t.Name, OK: ok, Duration: time.Since(start)}
+	rep := CycleReport{Target: t.Name, OK: ok && !interrupted, Interrupted: ok && interrupted, Duration: time.Since(start)}
 	if certs := client.Transport.(*http.Transport).TLSClientConfig.Certificates; len(certs) > 0 {
 		rep.ClientCert = certs[0].Leaf // parsed by LoadX509KeyPair
 	}
 	e.obs.CycleEnd(rep)
-	return ok
+	return rep.OK
 }
 
 func (r *run) labor(ctx context.Context, l *config.Labor) Status {
@@ -154,14 +162,29 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 		return skip("shutting down")
 	}
 
-	data := map[string]any{"vars": r.vars.Data(), "target": r.target.Name, "cycle": r.cycle}
+	if !lenient {
+		// The variable may still hold an older value, which is not what this step is about.
+		for _, name := range r.e.needs[s] {
+			if r.unavailable[name] {
+				return skip(fmt.Sprintf("needs %q, which was not set", name))
+			}
+		}
+	}
+	v := r.vars
+	if lenient && len(r.leftover) > 0 {
+		v = v.Clone()
+		for name, val := range r.leftover {
+			v.Set(name, val)
+		}
+	}
+	data := map[string]any{"vars": v.Data(), "target": r.target.Name, "cycle": r.cycle}
 	items := []any{nil}
 	if s.Foreach != "" {
-		v, ok := r.vars.Get(s.Foreach)
-		if !ok && (lenient || r.unavailable[s.Foreach]) {
+		list, ok := v.Get(s.Foreach)
+		if !ok && lenient {
 			return skip(fmt.Sprintf("needs %q, which was not set", s.Foreach))
 		}
-		if items, ok = v.Raw.([]any); !ok {
+		if items, ok = list.Raw.([]any); !ok {
 			return end(Failed, fmt.Sprintf("foreach: variable %q is not a list", s.Foreach))
 		}
 	}
@@ -191,11 +214,11 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 			where = fmt.Sprintf("item %d of %d: ", i+1, len(items))
 		}
 		rendered, err := tmpl.Render(&s.Config, data)
-		if undef := (*tmpl.UndefinedError)(nil); errors.As(err, &undef) && (lenient || r.unavailable[undef.Name]) {
+		if undef := (*tmpl.UndefinedError)(nil); errors.As(err, &undef) && lenient {
 			return skip(fmt.Sprintf("needs %q, which was not set", undef.Name))
 		}
 		if err != nil {
-			return end(Failed, r.vars.RedactError(where+err.Error()))
+			return end(Failed, v.RedactError(where+err.Error()))
 		}
 
 		curDelay := baseDelay
@@ -203,7 +226,7 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 			cfg := m.NewConfig()
 			// Unknown fields were rejected by Validate at startup; skip the strict round-trip here.
 			if err := rendered.Decode(cfg); err != nil {
-				return end(Failed, r.vars.RedactError(where+"config: "+r.maskYAMLCuts(err.Error())))
+				return end(Failed, v.RedactError(where+"config: "+maskYAMLCuts(v, err.Error())))
 			}
 			timeout := r.e.cfg.StepTimeout
 			if tr, ok := m.(module.BulkTransfer); ok && tr.IsTransfer(cfg) {
@@ -217,22 +240,22 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 				t0 = time.Now()
 			}
 
-			res, sctxErr := r.attempt(ctx, m, cfg, timeout)
+			res, sctxErr := r.attempt(ctx, m, cfg, v, timeout)
 			rep.Duration, rep.Phases, rep.Transfers, rep.Cert = time.Since(t0), res.Phases, res.Transfers, res.Cert
 
 			if res.Err == nil {
-				for name, v := range res.Captured {
-					r.vars.Set(name, v)
+				for name, val := range res.Captured {
+					r.vars.Set(name, val)
 					delete(r.unavailable, name)
+					delete(r.leftover, name)
 					if !slices.Contains(rep.Captured, name) {
 						rep.Captured = append(rep.Captured, name)
 					}
 				}
 				break
 			}
-			if ctx.Err() != nil {
-				// Interrupted by shutdown, not a real failure of the target.
-				return skip("shutting down")
+			if s.Mutating { // any other step had no effect to undo, and its assert may guard the cleanup
+				maps.Copy(r.leftover, res.Captured)
 			}
 			if attempt < attempts && r.wait(curDelay) {
 				if maxDelay > 0 && curDelay > 0 {
@@ -245,6 +268,7 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 				continue
 			}
 			if ctx.Err() != nil {
+				// Interrupted by shutdown, not a real failure of the target.
 				return skip("shutting down")
 			}
 			attemptInfo := ""
@@ -252,37 +276,34 @@ func (r *run) step(ctx context.Context, l *config.Labor, s *config.Step, n, tota
 				attemptInfo = fmt.Sprintf("after %d attempts: ", attempt)
 			}
 			if errors.Is(sctxErr, context.DeadlineExceeded) {
-				return end(Failed, r.vars.RedactError(fmt.Sprintf("%s%stimeout after %s: %v", where, attemptInfo, timeout, res.Err)))
+				return end(Failed, v.RedactError(fmt.Sprintf("%s%stimeout after %s: %v", where, attemptInfo, timeout, res.Err)))
 			}
-			return end(Failed, r.vars.RedactError(where+attemptInfo+res.Err.Error()))
+			return end(Failed, v.RedactError(where+attemptInfo+res.Err.Error()))
 		}
 	}
 	slices.Sort(rep.Captured)
 	return end(OK, "")
 }
 
-// wait pauses between two attempts and reports false if herakles is shutting down.
+// wait sleeps before the next attempt and reports whether to make it: a
+// shutdown ends the retries, those of cleanup steps too.
 func (r *run) wait(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 	select {
-	case <-r.stop:
-		return false
-	case <-time.After(d):
+	case <-r.stop.Done():
+	case <-timer.C:
 	}
-	select { // with no delay both can be ready
-	case <-r.stop:
-		return false
-	default:
-		return true
-	}
+	return r.stop.Err() == nil
 }
 
 // attempt runs the module once under the step timeout and returns the
 // timeout context's error, to tell a timeout from other failures.
-func (r *run) attempt(ctx context.Context, m module.Module, cfg any, timeout time.Duration) (module.Result, error) {
+func (r *run) attempt(ctx context.Context, m module.Module, cfg any, v *vars.Vars, timeout time.Duration) (module.Result, error) {
 	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	env := &module.Env{
-		Target: r.target.Name, Vars: r.vars, HTTPClient: r.client, UserAgent: r.e.cfg.UserAgent,
+		Target: r.target.Name, Vars: v, HTTPClient: r.client, UserAgent: r.e.cfg.UserAgent,
 		TLSConfig:    r.client.Transport.(*http.Transport).TLSClientConfig,
 		TraceParent:  "00-" + r.traceID + "-" + randomHex(8) + "-01", // sampled: probe traffic is worth keeping
 		AllowedHosts: r.target.AllowedHosts,
@@ -295,9 +316,9 @@ func (r *run) attempt(ctx context.Context, m module.Module, cfg any, timeout tim
 var yamlCut = regexp.MustCompile("(?s)`.{1,7}\\.\\.\\.`")
 
 // maskYAMLCuts masks the beginning of a secret that such a quote ends with.
-func (r *run) maskYAMLCuts(s string) string {
+func maskYAMLCuts(v *vars.Vars, s string) string {
 	return yamlCut.ReplaceAllStringFunc(s, func(q string) string {
-		return "`" + r.vars.RedactCut(q[1:len(q)-4]) + "...`"
+		return "`" + v.RedactCut(q[1:len(q)-4]) + "...`"
 	})
 }
 

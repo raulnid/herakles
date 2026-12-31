@@ -14,6 +14,7 @@ type tracer struct {
 	start, dnsStart, dnsDone        time.Time
 	connStart, connDone             time.Time
 	tlsStart, tlsDone, wrote, first time.Time
+	uploaded                        time.Time // the first request written, the one with the body
 }
 
 func (t *tracer) set(f *time.Time) {
@@ -26,8 +27,18 @@ func (t *tracer) set(f *time.Time) {
 
 func (t *tracer) begin() { t.set(&t.start) }
 
+// request forgets the phases of the previous request: a redirect sends another one.
+func (t *tracer) request() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, f := range []*time.Time{&t.dnsStart, &t.dnsDone, &t.connStart, &t.connDone, &t.tlsStart, &t.tlsDone, &t.wrote, &t.first} {
+		*f = time.Time{}
+	}
+}
+
 func (t *tracer) clientTrace() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
+		GetConn:      func(string) { t.request() },
 		DNSStart:     func(httptrace.DNSStartInfo) { t.set(&t.dnsStart) },
 		DNSDone:      func(httptrace.DNSDoneInfo) { t.set(&t.dnsDone) },
 		ConnectStart: func(string, string) { t.set(&t.connStart) },
@@ -36,9 +47,12 @@ func (t *tracer) clientTrace() *httptrace.ClientTrace {
 				t.set(&t.connDone)
 			}
 		},
-		TLSHandshakeStart:    func() { t.set(&t.tlsStart) },
-		TLSHandshakeDone:     func(tls.ConnectionState, error) { t.set(&t.tlsDone) },
-		WroteRequest:         func(httptrace.WroteRequestInfo) { t.set(&t.wrote) },
+		TLSHandshakeStart: func() { t.set(&t.tlsStart) },
+		TLSHandshakeDone:  func(tls.ConnectionState, error) { t.set(&t.tlsDone) },
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			t.set(&t.wrote)
+			t.set(&t.uploaded)
+		},
 		GotFirstResponseByte: func() { t.set(&t.first) },
 	}
 }
@@ -69,8 +83,8 @@ func (t *tracer) phases(end time.Time) map[string]time.Duration {
 func (t *tracer) uploadTime(firstRead time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if firstRead.IsZero() || t.wrote.Before(firstRead) {
+	if firstRead.IsZero() || t.uploaded.Before(firstRead) {
 		return 0
 	}
-	return t.wrote.Sub(firstRead)
+	return t.uploaded.Sub(firstRead)
 }

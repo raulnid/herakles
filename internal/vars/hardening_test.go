@@ -40,7 +40,7 @@ func TestRedactOverlappingSecrets(t *testing.T) {
 	}
 }
 
-func TestSecretMapWithNonStringKeys(t *testing.T) {
+func TestSecretMapWithAnyKeys(t *testing.T) {
 	v := New()
 	v.Set("m", Value{Raw: map[any]any{404: "tok-in-any-map"}, Secret: true})
 	if got := v.Redact("x tok-in-any-map"); got != "x ***" {

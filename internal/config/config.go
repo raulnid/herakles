@@ -3,6 +3,8 @@ package config
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -39,6 +41,18 @@ type Var struct {
 	Secret bool   `yaml:"secret"`
 }
 
+func (v *Var) UnmarshalYAML(n *yaml.Node) error {
+	var value yaml.Node
+	if err := DecodeFields(n, "var", map[string]any{"value": &value, "file": &v.File, "env": &v.Env, "secret": &v.Secret}); err != nil || value.Kind == 0 {
+		return err
+	}
+	c, err := inline(&value)
+	if err != nil {
+		return err
+	}
+	return c.Decode(&v.Value)
+}
+
 type Target struct {
 	Name         string         `yaml:"name"`
 	Safe         bool           `yaml:"safe"`
@@ -72,27 +86,7 @@ type Retry struct {
 }
 
 func (r *Retry) UnmarshalYAML(n *yaml.Node) error {
-	if n.Kind != yaml.MappingNode {
-		return fmt.Errorf("line %d: retry must be a mapping", n.Line)
-	}
-	for i := 0; i < len(n.Content); i += 2 {
-		k, v := n.Content[i], n.Content[i+1]
-		var err error
-		switch k.Value {
-		case "attempts":
-			err = v.Decode(&r.Attempts)
-		case "delay":
-			err = v.Decode(&r.Delay)
-		case "max_delay":
-			err = v.Decode(&r.MaxDelay)
-		default:
-			return fmt.Errorf("line %d: field %s not found in retry", k.Line, k.Value)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return DecodeFields(n, "retry", map[string]any{"attempts": &r.Attempts, "delay": &r.Delay, "max_delay": &r.MaxDelay})
 }
 
 // Step holds the core fields; the single remaining key names the module and
@@ -110,36 +104,31 @@ type Step struct {
 }
 
 func (s *Step) UnmarshalYAML(n *yaml.Node) error {
-	if n.Kind != yaml.MappingNode {
-		return fmt.Errorf("line %d: step must be a mapping", n.Line)
+	m, err := mapping(n, "step")
+	if err != nil {
+		return err
 	}
-	for i := 0; i < len(n.Content); i += 2 {
-		k, v := n.Content[i], n.Content[i+1]
-		var err error
-		switch k.Value {
-		case "name":
-			err = v.Decode(&s.Name)
-		case "description":
-			err = v.Decode(&s.Description)
-		case "optional":
-			err = v.Decode(&s.Optional)
-		case "mutating":
-			err = v.Decode(&s.Mutating)
-		case "foreach":
-			err = v.Decode(&s.Foreach)
-		case "timeout":
-			err = v.Decode(&s.Timeout)
-		case "retry":
-			err = v.Decode(&s.Retry)
-		default:
-			if s.Module != "" {
-				return fmt.Errorf("line %d: step has more than one module key (%q and %q)", k.Line, s.Module, k.Value)
-			}
-			s.Module, s.Config = k.Value, *v
+	core := map[string]any{
+		"name": &s.Name, "description": &s.Description, "optional": &s.Optional, "mutating": &s.Mutating,
+		"foreach": &s.Foreach, "timeout": &s.Timeout, "retry": &s.Retry,
+	}
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if core[k] != nil {
+			continue
 		}
+		v := m[k]
+		if s.Module != "" {
+			return fmt.Errorf("line %d: step has more than one module key (%q and %q)", v.Line, s.Module, k)
+		}
+		cfg, err := inline(&v)
 		if err != nil {
 			return err
 		}
+		s.Module, s.Config = k, *cfg
+		delete(m, k)
+	}
+	if err := decodeFields(m, "step", core); err != nil {
+		return err
 	}
 	if s.Module == "" {
 		return fmt.Errorf("line %d: step %q has no module key", n.Line, s.Name)

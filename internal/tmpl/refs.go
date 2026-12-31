@@ -21,7 +21,7 @@ import (
 // funcs adds URL escaping, cryptographic digests/HMAC, base64 encodings and
 // basic string helpers on top of text/template's built-ins (such as urlquery).
 var funcs = template.FuncMap{
-	"pathescape": url.PathEscape,
+	"pathescape": func(v any) string { return url.PathEscape(fmt.Sprint(v)) },
 	"sha256":     func(v any) string { h := sha256.Sum256([]byte(fmt.Sprint(v))); return hex.EncodeToString(h[:]) },
 	"sha512":     func(v any) string { h := sha512.Sum512([]byte(fmt.Sprint(v))); return hex.EncodeToString(h[:]) },
 	"hmac_sha256": func(key, v any) string {
@@ -60,7 +60,7 @@ func parseTemplate(src string) (*compiled, error) {
 }
 
 // Refs returns the top-level variable names a template reads as .vars.NAME
-// or $.vars.NAME, in order of first use.
+// or $.vars.NAME, or index .vars "NAME", in order of first use.
 //
 // shortcut: inside with/range the dot changes and .vars.X is still reported;
 // upgrade if someone rebinds dot to a map that has its own vars key.
@@ -118,6 +118,9 @@ func fields(t *template.Template, add func(ident []string)) {
 				}
 			}
 		case *parse.CommandNode:
+			if name, ok := indexedVar(n.Args); ok {
+				add([]string{"vars", name})
+			}
 			for _, a := range n.Args {
 				walk(a)
 			}
@@ -140,6 +143,19 @@ func fields(t *template.Template, add func(ident []string)) {
 	if t.Tree != nil { //nolint:staticcheck // nil check needs the field
 		walk(t.Root)
 	}
+}
+
+// indexedVar returns NAME for index .vars "NAME", which would render a missing
+// variable as <no value>.
+func indexedVar(args []parse.Node) (string, bool) {
+	if len(args) < 3 || args[0].String() != "index" {
+		return "", false
+	}
+	name, ok := args[2].(*parse.StringNode)
+	if !ok || (args[1].String() != ".vars" && args[1].String() != "$.vars") {
+		return "", false
+	}
+	return name.Text, true
 }
 
 func walkBranch(b *parse.BranchNode, walk func(parse.Node)) {

@@ -137,6 +137,11 @@ When `retry` is configured on a step, failed attempts are retried up to
 Each attempt gets its own step timeout and trace span id. Retries stop
 immediately on shutdown, also those of cleanup steps, which run once then.
 
+A create step can fail after the resource exists, when the server accepts the
+request but the answer fails another check. If the step is marked `mutating`,
+the `finally` and finalizer steps still see what it captured, so they can delete
+the resource. No other step does.
+
 ### Sweeping leftovers with `foreach`
 
 A process killed hard (SIGKILL, node loss) between creating and deleting a
@@ -287,6 +292,10 @@ It reports the `dns`, `connect`, `tls` and `total` phases in
 non-HTTP services. It sends no data: a TLS service that needs STARTTLS (SMTP
 on 587, PostgreSQL) is checked at the TCP level only.
 
+When a TLS 1.3 server asks for a client certificate, the step also waits a
+moment for its verdict (a session ticket, or 250 ms plus two handshakes of
+silence): such a server rejects a certificate only after the handshake.
+
 ## The `dns` module
 
 Resolves DNS records (`A`, `AAAA`, `CNAME`, `TXT`, `MX`, `SRV`), checks the
@@ -318,6 +327,10 @@ handshake and certificate on every backend IP behind a hostname:
     tls: true
     server_name: api.example.com
 ```
+
+`type: CNAME` returns no records for a name that has none. With `server`, the
+step fails if the answer came from the hosts file of the machine herakles runs
+on instead of that server.
 
 It reports the `dns` and `total` phases in `herakles_step_phase_seconds` and
 respects the target's `allowed_hosts` allowlist: both `name` and the host of

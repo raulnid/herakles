@@ -71,6 +71,11 @@ func run(args []string, stderr io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		// "-once true -target dev" would drop -target and probe every target.
+		fmt.Fprintf(stderr, "unexpected argument %q\n%s\n", fs.Arg(0), usage)
+		return 2
+	}
 	if report != nil && *report != "" && !*once {
 		fmt.Fprintln(stderr, "-report needs -once")
 		return 2

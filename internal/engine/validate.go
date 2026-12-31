@@ -75,6 +75,9 @@ func Validate(cfg *config.Config) error {
 				}
 				for si := range l.Finally {
 					check(l, &l.Finally[si], true)
+					for _, o := range outputs[&l.Finally[si]] {
+						defined[o] = true
+					}
 				}
 			}
 		}
@@ -123,7 +126,10 @@ func checkStep(s config.Step) ([]string, error) {
 	if o, ok := m.(module.Outputs); ok {
 		outs = o.Outputs(cfg)
 		slices.Sort(outs)
-		for _, name := range outs {
+		for i, name := range outs {
+			if i > 0 && outs[i-1] == name {
+				errs = append(errs, fmt.Errorf("output %q: set more than once", name))
+			}
 			if !config.VarName.MatchString(name) {
 				errs = append(errs, fmt.Errorf("output %q: name must match %s", name, config.VarName))
 			}

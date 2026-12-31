@@ -7,9 +7,9 @@
   "additionalProperties": false,
   "required": ["targets", "labors"],
   "properties": {
-    "interval": { "$ref": "#/$defs/duration", "description": "Pause between the start of two cycles of a target. Default 60s." },
-    "step_timeout": { "$ref": "#/$defs/duration", "description": "Time limit of each step. Default 10s." },
-    "transfer_timeout": { "$ref": "#/$defs/duration", "description": "Time limit of steps that upload a payload or verify a download (sha256/size). Default 120s." },
+    "interval": { "$ref": "#/$defs/positiveDuration", "description": "Pause between the start of two cycles of a target. Default 60s." },
+    "step_timeout": { "$ref": "#/$defs/positiveDuration", "description": "Time limit of each step. Default 10s." },
+    "transfer_timeout": { "$ref": "#/$defs/positiveDuration", "description": "Time limit of steps that upload a payload or verify a download (sha256/size). Default 120s." },
     "listen": { "type": "string", "description": "Address of /metrics and /health. Default :9090.", "examples": [":9090"] },
     "user_agent": { "type": "string", "description": "User-Agent of every request. Default identifies the traffic as synthetic." },
     "vars": { "$ref": "#/$defs/vars", "description": "Variables shared by every target. Target vars override them." },
@@ -28,6 +28,7 @@
   },
   "$defs": {
     "duration": { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$", "examples": ["30s", "2m", "1m30s"] },
+    "positiveDuration": { "$ref": "#/$defs/duration", "pattern": "[1-9]" },
     "template": { "type": "string", "pattern": "\\{\\{", "description": "A text/template expression, e.g. {{ .vars.token }}." },
     "ident": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
     "vars": {
@@ -40,9 +41,9 @@
       "additionalProperties": false,
       "description": "A variable source. Exactly one of value, file or env. Files and env are read again every cycle.",
       "properties": {
-        "value": { "description": "Literal value. Never put secrets here." },
-        "file": { "type": "string", "description": "File to read, e.g. a mounted Secret. Always treated as secret; a trailing newline is trimmed." },
-        "env": { "type": "string", "description": "Environment variable to read." },
+        "value": { "not": { "type": "null" }, "description": "Literal value. Never put secrets here." },
+        "file": { "type": "string", "minLength": 1, "description": "File to read, e.g. a mounted Secret. Always treated as secret; a trailing newline is trimmed." },
+        "env": { "type": "string", "minLength": 1, "description": "Environment variable to read." },
         "secret": { "type": "boolean", "description": "Mask the value in logs and errors." }
       },
       "oneOf": [{ "required": ["value"] }, { "required": ["file"] }, { "required": ["env"] }]
@@ -52,12 +53,15 @@
       "additionalProperties": false,
       "required": ["name"],
       "properties": {
-        "name": { "type": "string", "description": "Value of the target label on every metric." },
+        "name": { "type": "string", "minLength": 1, "description": "Value of the target label on every metric." },
         "safe": { "type": "boolean", "description": "Skip every step marked mutating: the same labors probe production read-only." },
         "allowed_hosts": {
           "type": "array",
           "description": "Optional egress allowlist of hostnames, *.domain wildcards, or IP literals this target may contact (including redirects).",
-          "items": { "type": "string", "minLength": 1 }
+          "items": {
+            "type": "string",
+            "anyOf": [{ "pattern": "^(\\*\\.)?[^*:/@?#\\s]+$" }, { "pattern": "^\\[?[0-9A-Fa-f]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\\]?$" }]
+          }
         },
         "vars": { "$ref": "#/$defs/vars" },
         "tls": {
@@ -79,7 +83,7 @@
       "additionalProperties": false,
       "required": ["name", "steps"],
       "properties": {
-        "name": { "type": "string" },
+        "name": { "type": "string", "minLength": 1 },
         "finalizer": { "type": "boolean", "description": "Run at the end of every cycle, even when another labor failed (logout and the like)." },
         "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/step" } },
         "finally": {
@@ -106,7 +110,7 @@
       "required": ["name"],
       "description": "One step: core fields plus exactly one module key.",
       "properties": {
-        "name": { "type": "string", "description": "Value of the step label. Unique within the labor." },
+        "name": { "type": "string", "minLength": 1, "description": "Value of the step label. Unique within the labor." },
         "description": { "type": "string", "description": "What the step does, shown in the log when it starts." },
         "optional": { "type": "boolean", "description": "A failure is recorded but the labor goes on." },
         "mutating": { "type": "boolean", "description": "The step writes; it is skipped on safe targets." },
@@ -125,7 +129,7 @@
       "required": ["name"],
       "description": "Resolve DNS records (A, AAAA, CNAME, TXT, MX, SRV), assert answers, and capture records for later steps.",
       "properties": {
-        "name": { "type": "string", "description": "Domain name to query." },
+        "name": { "type": "string", "minLength": 1, "description": "Domain name to query." },
         "type": {
           "description": "Record type. Default A.",
           "anyOf": [{ "enum": ["A", "AAAA", "CNAME", "TXT", "MX", "SRV", "a", "aaaa", "cname", "txt", "mx", "srv"] }, { "$ref": "#/$defs/template" }]
@@ -163,7 +167,7 @@
       "required": ["addr"],
       "description": "Open a TCP connection, optionally complete a TLS handshake with the target's tls settings, and close it.",
       "properties": {
-        "addr": { "type": "string", "description": "host:port to connect to." },
+        "addr": { "type": "string", "minLength": 1, "description": "host:port to connect to." },
         "tls": { "type": "boolean", "description": "Complete a TLS handshake: CA, client cert and insecure_skip_verify come from the target." },
         "server_name": { "type": "string", "description": "SNI and the name verified in the server cert. Default: the host of addr." }
       },
@@ -172,10 +176,11 @@
     "http": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["url"],
       "description": "One HTTP request. Fails unless the status is 2xx or listed in assert.status.",
       "properties": {
         "method": { "type": "string", "description": "Default GET.", "examples": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
-        "url": { "type": "string" },
+        "url": { "type": "string", "minLength": 1 },
         "follow_redirects": {
           "description": "Whether to follow 3xx redirects (up to 10). Default true. Set false to inspect redirect responses directly.",
           "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/template" }]
@@ -217,7 +222,8 @@
             "filename": { "type": "string" },
             "content_type": { "type": "string" },
             "payload": { "$ref": "#/$defs/payload" }
-          }
+          },
+          "not": { "required": ["value", "payload"] }
         }
       ]
     },
@@ -230,8 +236,8 @@
         "kind": { "anyOf": [{ "enum": ["random", "zip", "png"] }, { "type": "string" }] },
         "size": {
           "anyOf": [
-            { "type": "integer", "minimum": 1 },
-            { "type": "string", "pattern": "^[0-9]+\\s*([KMG]i?B|B)?$" },
+            { "type": "integer", "minimum": 1, "maximum": 4294967296 },
+            { "type": "string", "pattern": "^0*[1-9][0-9]*\\s*([KMG]i?B|B)?$" },
             { "$ref": "#/$defs/template" }
           ],
           "examples": ["5MiB", "512KB", 1024]
@@ -243,8 +249,8 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "jsonpath": { "type": "string", "examples": ["$.token", "$.items[0].id"] },
-        "header": { "type": "string" },
+        "jsonpath": { "type": "string", "minLength": 1, "examples": ["$.token", "$.items[0].id"] },
+        "header": { "type": "string", "minLength": 1 },
         "status": { "const": true },
         "all": { "type": "boolean", "description": "Every jsonpath match as a list, empty when nothing matches. For foreach." },
         "secret": { "type": "boolean", "description": "Mask the captured value in logs and errors." }
@@ -265,7 +271,9 @@
             "matches": { "type": "string", "minLength": 1 },
             "present": { "const": true },
             "absent": { "const": true }
-          }
+          },
+          "if": { "required": ["absent"] },
+          "then": { "maxProperties": 1 }
         }
       ]
     },

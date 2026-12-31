@@ -1,7 +1,6 @@
 package httpstep
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -90,42 +89,11 @@ func readBody(r io.Reader, length int64, keepJSON, hash, measure bool, expectedS
 	return rb, err
 }
 
-func (rb *respBody) json() (any, error) {
+func (rb *respBody) json() (*document, error) {
 	if len(rb.head) > maxJSON {
 		return nil, fmt.Errorf("response body over %d bytes, too large for jsonpath", maxJSON)
 	}
-	// UseNumber keeps large integer ids exact; jp walks the generic result.
-	dec := json.NewDecoder(bytes.NewReader(rb.head))
-	dec.UseNumber()
-	var doc any
-	if err := dec.Decode(&doc); err != nil {
-		return nil, fmt.Errorf("response is not JSON: %w", err)
-	}
-	if dec.More() {
-		return nil, errors.New("response is not JSON: data after the first value")
-	}
-	if deeperThan(maxDepth, doc) {
-		return nil, fmt.Errorf("response nests JSON deeper than %d levels", maxDepth)
-	}
-	return doc, nil
-}
-
-func deeperThan(levels int, v any) bool {
-	switch v := v.(type) {
-	case map[string]any:
-		for _, c := range v {
-			if levels == 0 || deeperThan(levels-1, c) {
-				return true
-			}
-		}
-	case []any:
-		for _, c := range v {
-			if levels == 0 || deeperThan(levels-1, c) {
-				return true
-			}
-		}
-	}
-	return false
+	return parseJSON(rb.head)
 }
 
 func (rb *respBody) text() ([]byte, error) {
@@ -225,81 +193,25 @@ func compile(path string) (jp.Expr, error) {
 	return x, nil
 }
 
-func first(doc any, path string) (any, error) {
+func first(doc *document, path string) (any, error) {
 	x, err := compile(path)
 	if err != nil {
 		return nil, fmt.Errorf("jsonpath %s: %w", path, err)
 	}
-	got := get(x, path, doc)
+	got := doc.get(x)
 	if len(got) == 0 {
 		return nil, errors.New("jsonpath " + path + " matched nothing")
 	}
 	return got[0], nil
 }
 
-// get evaluates a path. A filter like [?(@.n > 10)] skips a json.Number, so it
-// runs on a copy with Go numbers, and what it finds gets its exact text back.
-func get(x jp.Expr, path string, doc any) []any {
-	if !strings.Contains(path, "?") {
-		return x.Get(doc)
-	}
-	texts := map[any]any{}
-	got := x.Get(mapScalars(doc, func(v any) any {
-		num := goNumber(v)
-		if num != v {
-			texts[num] = v
-		}
-		return num
-	}))
-	return mapScalars(got, func(v any) any {
-		if n, ok := texts[v]; ok {
-			return n
-		}
-		return v
-	}).([]any)
-}
-
-// goNumber turns a json.Number into an int64 or a float64. An integer over 64
-// bits stays as it is: a float could turn an id into another one.
-func goNumber(v any) any {
-	n, ok := v.(json.Number)
-	if !ok {
-		return v
-	}
-	if i, err := n.Int64(); err == nil {
-		return i
-	}
-	if f, err := n.Float64(); err == nil && strings.ContainsAny(string(n), ".eE") {
-		return f
-	}
-	return v
-}
-
-func mapScalars(v any, f func(any) any) any {
-	switch v := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for k, c := range v {
-			out[k] = mapScalars(c, f)
-		}
-		return out
-	case []any:
-		out := make([]any, len(v))
-		for i, c := range v {
-			out[i] = mapScalars(c, f)
-		}
-		return out
-	}
-	return f(v)
-}
-
 // jsonEqual compares through JSON so 5, int64(5) and 5.0 are equal.
 func jsonEqual(a, b any) bool {
-	return jsonString(mapScalars(a, goNumber)) == jsonString(mapScalars(b, goNumber))
+	return jsonString(a) == jsonString(b)
 }
 
 func jsonString(v any) string {
-	b, err := json.Marshal(v)
+	b, err := json.Marshal(canonical(v))
 	if err != nil {
 		return fmt.Sprint(v)
 	}

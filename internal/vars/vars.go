@@ -163,6 +163,11 @@ func (v *Vars) Get(name string) (Value, bool) {
 // live map, not a copy: callers must not modify it.
 func (v *Vars) Data() map[string]any { return v.raw }
 
+// Clone returns a copy that can learn more secrets without changing v.
+func (v *Vars) Clone() *Vars {
+	return &Vars{raw: maps.Clone(v.raw), secret: maps.Clone(v.secret), secrets: maps.Clone(v.secrets)}
+}
+
 // Redact masks every secret value found in s. Secrets that overlap are masked
 // together, so none leaves a tail behind.
 func (v *Vars) Redact(s string) string { return v.mask(s, false) }

@@ -19,7 +19,7 @@ func authed(method, path string, body *bytes.Buffer) *http.Request {
 	return r
 }
 
-func upload(files ...string) *http.Request {
+func uploadRequest(files ...string) *http.Request {
 	b := &bytes.Buffer{}
 	mw := multipart.NewWriter(b)
 	_ = mw.WriteField("name", "original")
@@ -41,7 +41,7 @@ func loggedIn() *server {
 
 func TestChecksumIsOfTheStoredFile(t *testing.T) {
 	w := httptest.NewRecorder()
-	loggedIn().ServeHTTP(w, upload("first", "second"))
+	loggedIn().ServeHTTP(w, uploadRequest("first", "second"))
 	var p project
 	_ = json.Unmarshal(w.Body.Bytes(), &p)
 	if sum := sha256.Sum256([]byte("second")); p.SHA256 != hex.EncodeToString(sum[:]) {
@@ -87,7 +87,7 @@ func TestCreateReplyDoesNotRaceWithRename(t *testing.T) {
 		}()
 		time.Sleep(200 * time.Millisecond) // no synchronization on purpose: -race must see the two accesses
 	}}
-	s.ServeHTTP(w, upload("data"))
+	s.ServeHTTP(w, uploadRequest("data"))
 	if !strings.Contains(w.Body.String(), "original") {
 		t.Errorf("the reply to the upload shows a later rename: %s", w.Body.String())
 	}

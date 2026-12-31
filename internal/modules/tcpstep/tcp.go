@@ -9,7 +9,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"time"
 
 	"github.com/raulnid/herakles/internal/module"
@@ -91,6 +93,17 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 		}
 		tc.ServerName = cmp.Or(c.ServerName, host)
 		tc.NextProtos = nil // the HTTP transport adds h2 and http/1.1 to the shared config on its first request
+		certs, asked := tc.Certificates, false
+		tc.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			asked = true
+			for i := range certs { // what crypto/tls does by default
+				if info.SupportsCertificate(&certs[i]) == nil {
+					return &certs[i], nil
+				}
+			}
+			return new(tls.Certificate), nil
+		}
+		tc.ClientSessionCache = onTicket(func() { _ = conn.SetReadDeadline(time.Now()) })
 		t = time.Now()
 		tlsConn := tls.Client(conn, tc)
 		err := tlsConn.HandshakeContext(ctx)
@@ -101,10 +114,43 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 		defer func() { _ = tlsConn.Close() }()
 		st := tlsConn.ConnectionState()
 		res.Cert = module.FirstToExpire(&st)
+		if asked && st.Version == tls.VersionTLS13 {
+			if err := awaitVerdict(ctx, tlsConn, 2*res.Phases["tls"]+verdictWait); err != nil {
+				return fail(&res, start, fmt.Errorf("client certificate rejected: %w", err))
+			}
+		}
 	}
 	res.Phases["total"] = time.Since(start)
 	return res
 }
+
+// verdictWait is the extra time given to the server to judge the client
+// certificate, on top of two handshakes' worth of round trips.
+const verdictWait = 250 * time.Millisecond
+
+// awaitVerdict waits for the alert of a server that refuses the client: in
+// TLS 1.3 the handshake is over for the client before the server has seen its
+// certificate. Silence means accepted; most servers send a session ticket,
+// which ends the wait at once.
+func awaitVerdict(ctx context.Context, conn *tls.Conn, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetReadDeadline(deadline)
+	_, err := conn.Read(make([]byte, 1))
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+// onTicket is a session cache that never resumes and tells when the server
+// sends a ticket.
+type onTicket func()
+
+func (onTicket) Get(string) (*tls.ClientSessionState, bool) { return nil, false }
+func (f onTicket) Put(string, *tls.ClientSessionState)      { f() }
 
 func fail(res *module.Result, start time.Time, err error) module.Result {
 	res.Err = err

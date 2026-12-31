@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +40,9 @@ func New(cfg *config.Config, obs Observer) *Engine {
 			for si := range steps {
 				s := &steps[si]
 				e.needs[s], _ = tmpl.NodeRefs(&s.Config) // a malformed template fails when it renders
+				if s.Foreach != "" && !slices.Contains(e.needs[s], s.Foreach) {
+					e.needs[s] = append(e.needs[s], s.Foreach)
+				}
 				e.outputs[s] = outputs(s)
 				e.names[l] = append(e.names[l], s.Name)
 			}
@@ -62,7 +66,7 @@ func outputs(s *config.Step) []string {
 }
 
 // Once runs one cycle of every target in parallel and reports whether all
-// required steps passed. An interrupted run did not check everything: it is false.
+// required steps passed. An interrupted cycle did not check everything: it is false.
 func (e *Engine) Once(ctx context.Context) bool {
 	var ok atomic.Bool
 	ok.Store(true)
@@ -71,7 +75,7 @@ func (e *Engine) Once(ctx context.Context) bool {
 			ok.Store(false)
 		}
 	})
-	return ok.Load() && ctx.Err() == nil
+	return ok.Load()
 }
 
 // Run starts one loop per target and blocks until ctx is cancelled and every

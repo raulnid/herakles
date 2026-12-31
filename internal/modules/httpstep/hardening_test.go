@@ -59,13 +59,6 @@ func journey(t *testing.T, key string, steps ...string) string {
 	return strings.Join(r.out, "\n")
 }
 
-func serve(t *testing.T, f http.HandlerFunc) string {
-	t.Helper()
-	s := httptest.NewServer(f)
-	t.Cleanup(s.Close)
-	return s.URL
-}
-
 // raw answers every connection with resp and then keeps it open.
 func raw(t *testing.T, resp string) string {
 	t.Helper()

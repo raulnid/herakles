@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-// FuzzRedact: no form of a secret survives, wherever it stands and even if the
+// FuzzRedactForms: no form of a secret survives, wherever it stands and even if the
 // text ends in the middle of it.
-func FuzzRedact(f *testing.F) {
+func FuzzRedactForms(f *testing.F) {
 	f.Add("tok-abc-123", "Bearer ", "; rest", 0)
 	f.Add("aaaa", "aaa", "aaaaa", 3)
 	f.Add("p/ss w\u00f6rd\n", "https://u:", "@h/", 7)

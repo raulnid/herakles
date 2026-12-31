@@ -126,7 +126,9 @@ func (m *Metrics) LaborEnd(r engine.LaborReport) {
 }
 
 func (m *Metrics) CycleEnd(r engine.CycleReport) {
-	m.cycleSuccess.WithLabelValues(r.Target).Set(bool01(r.OK))
+	if !r.Interrupted {
+		m.cycleSuccess.WithLabelValues(r.Target).Set(bool01(r.OK))
+	}
 	// A cert that stops loading keeps its last values, so the alert still fires as it nears expiry.
 	if c := r.ClientCert; c != nil {
 		m.clientExpiry.WithLabelValues(r.Target).Set(float64(c.NotAfter.Unix()))

@@ -10,7 +10,7 @@ func step(s string) string {
 	return "targets: [{name: prod, safe: true}]\nlabors: [{name: l, steps: [" + s + "]}]\n"
 }
 
-func TestDuplicateKeysRejected(t *testing.T) {
+func TestDuplicateKeysInStepsRejected(t *testing.T) {
 	for _, src := range []string{
 		"{name: s, mutating: true, http: {}, mutating: false}",
 		"{name: s, http: {}, retry: {attempts: 2, attempts: 100}}",
@@ -36,7 +36,7 @@ func TestAliasExpansionBounded(t *testing.T) {
 		"billion laughs": bomb.String(),
 		"cycle":          "{name: s, http: &x {body: {json: *x}}}",
 	} {
-		if _, err := Parse([]byte(step(src))); err == nil || !strings.Contains(err.Error(), "alias") {
+		if _, err := Parse([]byte(step(src))); err == nil || !strings.Contains(err.Error(), "alias") && !strings.Contains(err.Error(), "contains itself") {
 			t.Errorf("%s: err = %v, want an alias error", name, err)
 		}
 	}
@@ -45,7 +45,7 @@ func TestAliasExpansionBounded(t *testing.T) {
 	}
 }
 
-func TestSecondDocumentRejected(t *testing.T) {
+func TestSecondDocumentNotDropped(t *testing.T) {
 	c, err := Parse([]byte(base + "---\nlabors: [{name: ignored, steps: [{name: s, http: {}}]}]\n"))
 	if err == nil {
 		t.Errorf("the second document was dropped without a word: %d labor", len(c.Labors))

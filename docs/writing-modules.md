@@ -22,7 +22,7 @@ It applies the timeout through `ctx`, measures the duration, and turns the
 | `Result` field | Becomes |
 |---|---|
 | `Err` | Step failure. Secrets are masked before logging. |
-| `Captured` | Variables for later steps (`vars.Value{Raw, Secret}`). |
+| `Captured` | Variables for later steps (`vars.Value{Raw, Secret}`). Next to an `Err`, those of a `mutating` step reach only the cleanup steps. |
 | `Phases` | `herakles_step_phase_seconds{phase=...}`. |
 | `Transfers` | `herakles_transfer_bytes_per_second{direction=...}`. |
 | `Cert` | `herakles_tls_cert_expiry_timestamp_seconds` and `..._not_before_...`. Fill it with `module.FirstToExpire(&connState)`. |

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/raulnid/herakles/internal/module"
@@ -116,6 +117,7 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	}
 
 	resolver := net.DefaultResolver
+	var asked atomic.Bool
 	if c.Server != "" {
 		host, _, err := net.SplitHostPort(c.Server)
 		if err == nil {
@@ -128,6 +130,7 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 		resolver = &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				asked.Store(true)
 				var d net.Dialer
 				return d.DialContext(ctx, network, server)
 			},
@@ -137,6 +140,9 @@ func (Module) Run(ctx context.Context, cfg any, env *module.Env) module.Result {
 	t := time.Now()
 	records, err := lookup(ctx, resolver, qtype, c.Name)
 	res.Phases["dns"] = time.Since(t)
+	if err == nil && c.Server != "" && !asked.Load() {
+		err = fmt.Errorf("%s is an IP address or in this machine's hosts file: server %s was not asked", c.Name, c.Server)
+	}
 	if err != nil {
 		// Allow NXDOMAIN / no-such-host when min_records is explicitly 0 and no content assertions exist.
 		var dnsErr *net.DNSError
@@ -235,8 +241,8 @@ func lookup(ctx context.Context, r *net.Resolver, qtype, name string) ([]string,
 			return nil, err
 		}
 		cname = strings.TrimSuffix(cname, ".")
-		if cname == "" {
-			return nil, nil
+		if cname == "" || strings.EqualFold(cname, strings.TrimSuffix(name, ".")) {
+			return nil, nil // without a CNAME the resolver returns the name itself
 		}
 		return []string{cname}, nil
 	case "TXT":
