@@ -26,7 +26,7 @@ var funcs = template.FuncMap{
 	"sha512":     func(v any) string { h := sha512.Sum512([]byte(fmt.Sprint(v))); return hex.EncodeToString(h[:]) },
 	"hmac_sha256": func(key, v any) string {
 		mac := hmac.New(sha256.New, []byte(fmt.Sprint(key)))
-		_, _ = mac.Write([]byte(fmt.Sprint(v)))
+		_, _ = fmt.Fprint(mac, v)
 		return hex.EncodeToString(mac.Sum(nil))
 	},
 	"base64":    func(v any) string { return base64.StdEncoding.EncodeToString([]byte(fmt.Sprint(v))) },

@@ -168,7 +168,7 @@ func TestStrictFieldErrorsNameTheField(t *testing.T) {
 		"retry list":  {withSteps("{name: a, retry: [1], http: {}}"), "retry must be a mapping"},
 		"step scalar": {withSteps("just-text"), "step must be a mapping"},
 		"target tls":  {"targets: [{name: dev, tls: {ca: x}}]\nlabors: [{name: l, steps: [{name: s, http: {}}]}]\n", "field ca not found"},
-		"labor":       {"targets: [{name: dev}]\nlabors: [{name: l, finaly: [], steps: [{name: s, http: {}}]}]\n", "field finaly not found"},
+		"labor":       {"targets: [{name: dev}]\nlabors: [{name: l, finals: [], steps: [{name: s, http: {}}]}]\n", "field finals not found"},
 		"wrong type":  {withSteps("{name: a, optional: maybe, http: {}}"), "into bool"},
 		"int timeout": {withSteps("{name: a, timeout: 30, http: {}}"), "into time.Duration"},
 	} {

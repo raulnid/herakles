@@ -137,7 +137,9 @@ func TestFreshSecretMaskedWhenItsStepFails(t *testing.T) {
 		}
 	}
 	// Bodies that are not JSON stay visible: an error page is what one needs to debug.
-	html := serve(t, func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "<html>bad gateway</html>", 502) })
+	html := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "<html>bad gateway</html>", http.StatusBadGateway)
+	})
 	if out := journey(t, "unused", `{name: s, http: {url: "`+html+`", capture: {a: {jsonpath: $.token, secret: true}}}}`); !strings.Contains(out, "bad gateway") {
 		t.Errorf("error page hidden: %s", out)
 	}
